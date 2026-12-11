@@ -1047,7 +1047,7 @@ def test_review_record_payload_pass(plugin_module):
         "65d1db42048b9a9900df932357cce937", messages,
         verdict="pass", review_reason="",
         llm_result=_llm_full_response("pass"), task_name="fast_model",
-        elapsed_ms=850.0,
+        elapsed_ms=850.0, started_at="2026-12-11T22:39:44.000",
     )
     # 三条消息原样进记录
     assert [m["role"] for m in data["messages"]] == ["system", "user", "user"]
@@ -1062,6 +1062,15 @@ def test_review_record_payload_pass(plugin_module):
     # output_items 用 AssistantMessageItem 形态，列表页可显示返回摘要
     assert data["output_items"][0]["item_type"] == "AssistantMessageItem"
     assert '"verdict": "pass"' in data["output_items"][0]["parts"][0]["text"]
+    # 诊断条目：Provider 调用诊断面板渲染基础条所需的最小结构
+    attempt = data["generation_attempts"][0]
+    assert attempt["status"] == "succeeded"
+    assert attempt["model"] == "glm-5.3-flash"
+    assert attempt["duration_ms"] == 850.0
+    assert attempt["started_at"] == "2026-12-11T22:39:44.000"
+    assert attempt["workflow_attempt"] == 1
+    assert attempt["provider_attempt"] == 1
+    assert len(attempt["attempt_id"].split(":")) == 2
     # 记录可序列化（写盘时 json.dumps 的前提）
     json.dumps(data, ensure_ascii=False)
 
@@ -1077,6 +1086,7 @@ def test_review_record_payload_fail(plugin_module):
         "s1", messages,
         verdict="fail", review_reason="无法解析审阅输出: 不是 JSON",
         llm_result=llm_result, task_name="fast_model", elapsed_ms=120.0,
+        started_at="2026-12-11T22:40:01.000",
     )
     # 模型名缺失时回退任务名
     assert data["metadata"]["model_name"] == "fast_model"
@@ -1085,26 +1095,137 @@ def test_review_record_payload_fail(plugin_module):
     assert data["output_items"][0]["parts"][0]["text"] == "不是 JSON"
     # 无 token 字段时 metadata 不携带 token 键
     assert "prompt_tokens" not in data["metadata"]
+    # 有响应文本时诊断状态为成功（解析失败属于判定链路，调用本身成功）
+    assert data["generation_attempts"][0]["status"] == "succeeded"
     # llm_result 为 None（调用异常）时响应段为空、模型名回退任务名
     data2 = plugin._build_review_record_payload(
         "s1", messages,
         verdict="fail", review_reason="llm.generate 异常: 超时",
         llm_result=None, task_name="fast_model", elapsed_ms=15000.0,
+        started_at="2026-12-11T22:40:02.000",
     )
     assert data2["output_items"] == []
     assert data2["metadata"]["model_name"] == "fast_model"
+    # 无响应文本时诊断状态为失败
+    assert data2["generation_attempts"][0]["status"] == "failed"
 
 
 def test_review_record_disabled_no_write(plugin_module):
     """默认配置（开关关闭）下写记录函数直接短路，不产生任何目录。"""
     plugin = make_plugin(plugin_module)
     target_dir = plugin._review_record_dir("probe")
-    plugin._write_review_record(
+    asyncio.run(plugin._write_review_record(
         "probe", [{"role": "system", "content": "x"}],
         verdict="pass", review_reason="",
         llm_result=None, task_name="fast_model", elapsed_ms=1.0,
-    )
+        started_at="2026-12-11T22:40:03.000",
+    ))
     assert not target_dir.exists()
+
+
+def test_session_dir_name_build(plugin_module):
+    """会话目录名按宿主 build_preview_chat_dir_name 规则拼接。"""
+    plugin = make_plugin(plugin_module)
+    # 私聊：平台_私聊_用户ID
+    assert plugin._build_session_dir_name({
+        "platform": "qq", "user_id": "1135808629", "group_id": None,
+        "is_group_session": False,
+    }) == "qq_private_1135808629"
+    # 群聊：平台_群聊_群号
+    assert plugin._build_session_dir_name({
+        "platform": "qq", "user_id": "", "group_id": "703415708",
+        "is_group_session": True,
+    }) == "qq_group_703415708"
+    # 平台别名 telegram → tg（对齐宿主 normalize_platform_name）
+    assert plugin._build_session_dir_name({
+        "platform": "Telegram", "user_id": "user-9", "group_id": None,
+        "is_group_session": False,
+    }) == "tg_private_user-9"
+    # 特殊字符走白名单替换
+    assert plugin._build_session_dir_name({
+        "platform": "qq", "user_id": "id 12!", "group_id": None,
+        "is_group_session": False,
+    }) == "qq_private_id_12"
+    # 缺目标 ID 回退 unknown_chat
+    assert plugin._build_session_dir_name({
+        "platform": "qq", "user_id": "", "group_id": "",
+        "is_group_session": False,
+    }) == "unknown_chat"
+
+
+def test_session_display_name_resolve(plugin_module):
+    """session_id 经全量聊天流能力解析为会话目录名，命中后走缓存。"""
+    streams = {
+        "success": True,
+        "streams": [
+            {"session_id": "hash-private", "platform": "qq", "user_id": "1135808629",
+             "group_id": None, "is_group_session": False},
+            {"session_id": "hash-group", "platform": "qq", "user_id": "",
+             "group_id": "703415708", "is_group_session": True},
+        ],
+    }
+    calls = {"n": 0}
+
+    async def fake_rpc(method, plugin_id, payload):
+        if payload["capability"] == "chat.get_all_streams":
+            calls["n"] += 1
+            return streams
+        raise AssertionError(f"unexpected capability: {payload['capability']}")
+
+    plugin = make_live_plugin(plugin_module, fake_rpc)
+    # 未命中 → 拉一次全量流并解析
+    assert asyncio.run(plugin._resolve_session_display_name("hash-private")) == "qq_private_1135808629"
+    assert asyncio.run(plugin._resolve_session_display_name("hash-group")) == "qq_group_703415708"
+    assert calls["n"] == 1
+    # 命中缓存，不再发能力调用
+    assert asyncio.run(plugin._resolve_session_display_name("hash-private")) == "qq_private_1135808629"
+    assert calls["n"] == 1
+    # 流列表里没有的会话回退规范化 session_id（纯非法字符被替换后空串回退 unknown）
+    assert asyncio.run(plugin._resolve_session_display_name("别的会话!")) == "unknown"
+    # 空 session_id 回退 unknown
+    assert asyncio.run(plugin._resolve_session_display_name("")) == "unknown"
+
+
+def test_session_display_name_resolve_failure(plugin_module):
+    """能力返回失败或抛异常时回退规范化 session_id，不影响记录写入。"""
+
+    async def failing_rpc(method, plugin_id, payload):
+        if payload["capability"] == "chat.get_all_streams":
+            raise RuntimeError("rpc down")
+        raise AssertionError(f"unexpected capability: {payload['capability']}")
+
+    plugin = make_live_plugin(plugin_module, failing_rpc)
+    assert asyncio.run(plugin._resolve_session_display_name("hash-private")) == "hash-private"
+
+    async def unsuccessful_rpc(method, plugin_id, payload):
+        if payload["capability"] == "chat.get_all_streams":
+            return {"success": False, "error": "x"}
+        raise AssertionError(f"unexpected capability: {payload['capability']}")
+
+    plugin2 = make_live_plugin(plugin_module, unsuccessful_rpc)
+    assert asyncio.run(plugin2._resolve_session_display_name("hash-private")) == "hash-private"
+
+
+def test_review_record_overflow_collection(plugin_module):
+    """超出上限时收集最旧的记录文件名，未超出时不动。"""
+    plugin = make_plugin(plugin_module)
+    keep = plugin._get_record_retention()
+    assert keep == 256
+    # 未达上限：不删任何
+    few = [f"{1000 + i}-abc{i}.json" for i in range(10)]
+    assert plugin._collect_overflow_review_records(few, keep) == []
+    # 恰好等于上限：不删任何
+    exact = [f"{1000 + i}-abc{i}.json" for i in range(keep)]
+    assert plugin._collect_overflow_review_records(exact, keep) == []
+    # 超出：删最旧的（毫秒时间戳前缀，字符串排序等价时间排序）
+    overflow = [f"{1000 + i}-abc{i}.json" for i in range(keep + 3)]
+    doomed = plugin._collect_overflow_review_records(overflow, keep)
+    assert doomed == sorted(overflow)[:3]
+    assert all(name in overflow for name in doomed)
+    assert f"{1000}-abc0.json" in doomed
+    assert f"{1002}-abc2.json" in doomed
+    assert f"{1003}-abc3.json" not in doomed
+    # 非 JSON 文件不参与修剪计数（_trim_review_records 的过滤在扫描侧）
 
 
 def test_review_record_dir_locate(plugin_module):

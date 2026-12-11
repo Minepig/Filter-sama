@@ -66,10 +66,23 @@ retry_on_reply_response（字面未命中，或复核开启）
 _review_reply 每个出口（pass / block / fail 全形态）
    → _write_review_record：[llm_review].write_review_records 开启时把
      _build_review_record_payload 组装的 JSON 写入
-     <实例目录>/logs/maisaka_prompt/llm_review/<规范化 session_id>/{毫秒}-{uuid}.json
+     <实例目录>/logs/maisaka_prompt/llm_review/<会话目录名>/{毫秒}.json
+   → 会话目录名对齐宿主 build_preview_chat_dir_name 规则（qq_private_<QQ号> /
+     qq_group_<群号>，含 telegram→tg 平台别名）：session_id 经
+     chat.get_all_streams 能力解析（首次送审拉一次全量流建映射缓存，
+     解析失败回退规范化 session_id）——页面按该格式拆目录名才能解析出
+     真实聊天流
+   → 文件名纯毫秒时间戳（同毫秒递增），对齐宿主记录命名：关联步骤
+     端点校验 stem.isdigit（reasoning_process.py:2537）
+   → 写盘后同步修剪该会话目录（_trim_review_records：每聊天流保留
+     [llm_review].record_retention_per_chat 条、默认 256，超出删最旧——
+     主程序的容量管理只作用于自己写入的目录，外来目录不会被它清理，
+     修剪由插件自己完成，行为对齐宿主 _trim_overflow）
    → WebUI 推理过程页目录扫描自动列出 llm_review 类型；metadata 键让
      列表/详情显示模型名、耗时、token 数与判定结论；output_items 用
-     AssistantMessageItem 形态生成列表摘要
+     AssistantMessageItem 形态生成列表摘要；generation_attempts 合成一条
+     诊断条目（status / model / duration / started_at），Provider 调用诊断
+     面板据此渲染基础条，provider 名与 wire 载荷能力层不提供、留空
    → 实例目录定位：record_dir 配置覆盖 > MAIBOT_INSTANCE_DIR 环境变量 >
      插件部署位置上推两级（宿主源码 paths.py：第三方插件固定在
      <实例>/plugins/ 下）；写盘失败记一条日志并停写，热更新或重载后恢复

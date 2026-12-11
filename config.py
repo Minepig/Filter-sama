@@ -456,6 +456,17 @@ class LLMReviewConfig(PluginConfigBase):
             "order": 17,
         },
     )
+    record_retention_per_chat: int = Field(
+        default=256,
+        ge=1,
+        description="每个聊天流保留的审阅记录条数上限，超出时删最旧的。",
+        json_schema_extra={
+            "label": "每聊天流保留条数",
+            "hint": "默认 256，与主程序自己的推理记录容量管理一致（每个聊天流独立"
+                    "计数）。每次写盘后同步修剪，只影响本插件写的 llm_review 目录。",
+            "order": 18,
+        },
+    )
 
 
 class RetryModelConfig(PluginConfigBase):

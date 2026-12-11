@@ -59,6 +59,7 @@ import os
 import re
 import time
 import uuid
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
 
@@ -117,6 +118,8 @@ class FilterSamaPlugin(MaiBotPlugin):
     # preview_path_utils.normalize_preview_name 的替换规则）
     _REVIEW_RECORD_STAGE = "llm_review"
     _SAFE_DIR_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+    # 平台目录名别名，对齐宿主 preview_path_utils.normalize_platform_name
+    _PLATFORM_ALIASES = {"telegram": "tg"}
 
     def __init__(self) -> None:
         super().__init__()
@@ -133,6 +136,8 @@ class FilterSamaPlugin(MaiBotPlugin):
         # 审阅记录写盘故障标志：一次写失败后停写（避免每轮刷错误日志），
         # 配置热更新时重置重试
         self._record_write_disabled = False
+        # session_id → 会话目录名（qq_private_<id> 等）的缓存，首次写记录时建立
+        self._session_display_map: dict[str, str] = {}
 
     # ── 生命周期 ───────────────────────────────────────────────────────
 
@@ -1138,6 +1143,7 @@ class FilterSamaPlugin(MaiBotPlugin):
             {"role": "user", "content": self._get_review_output_instruction()},
         ]
         started = time.perf_counter()
+        started_at = datetime.now().isoformat(timespec="milliseconds")
         try:
             result = await self.ctx.llm.generate(
                 prompt=messages,
@@ -1147,11 +1153,12 @@ class FilterSamaPlugin(MaiBotPlugin):
             )
         except Exception as exc:
             self._on_review_failure(f"llm.generate 异常（模型任务={task_name}）: {exc}")
-            self._write_review_record(
+            await self._write_review_record(
                 session_id, messages,
                 verdict="fail", review_reason=f"llm.generate 异常: {exc}",
                 llm_result=None, task_name=task_name,
                 elapsed_ms=(time.perf_counter() - started) * 1000,
+                started_at=started_at,
             )
             return "fail", ""
 
@@ -1159,22 +1166,24 @@ class FilterSamaPlugin(MaiBotPlugin):
             detail = result.get("error") or result.get("reasoning") or "未知错误" \
                 if isinstance(result, dict) else "返回类型异常"
             self._on_review_failure(f"llm.generate 失败（模型任务={task_name}）: {detail}")
-            self._write_review_record(
+            await self._write_review_record(
                 session_id, messages,
                 verdict="fail", review_reason=f"llm.generate 失败: {detail}",
                 llm_result=result, task_name=task_name,
                 elapsed_ms=(time.perf_counter() - started) * 1000,
+                started_at=started_at,
             )
             return "fail", ""
 
         review_text = str(result.get("response") or "").strip()
         if not review_text:
             self._on_review_failure(f"审阅模型返回空内容（模型任务={task_name}）")
-            self._write_review_record(
+            await self._write_review_record(
                 session_id, messages,
                 verdict="fail", review_reason="审阅模型返回空内容",
                 llm_result=result, task_name=task_name,
                 elapsed_ms=(time.perf_counter() - started) * 1000,
+                started_at=started_at,
             )
             return "fail", ""
 
@@ -1186,10 +1195,11 @@ class FilterSamaPlugin(MaiBotPlugin):
                 f"[Filter-sama] LLM 审阅驳回（模型任务={task_name}, "
                 f"耗时 {elapsed:.2f}s）: {reason}"
             )
-            self._write_review_record(
+            await self._write_review_record(
                 session_id, messages,
                 verdict="block", review_reason=reason or "审阅模型未给出原因",
                 llm_result=result, task_name=task_name, elapsed_ms=elapsed * 1000,
+                started_at=started_at,
             )
             return "block", reason or "审阅模型未给出原因"
         if verdict == "pass":
@@ -1197,21 +1207,23 @@ class FilterSamaPlugin(MaiBotPlugin):
             self._log(
                 f"[Filter-sama] LLM 审阅通过（模型任务={task_name}, 耗时 {elapsed:.2f}s）"
             )
-            self._write_review_record(
+            await self._write_review_record(
                 session_id, messages,
                 verdict="pass", review_reason="",
                 llm_result=result, task_name=task_name, elapsed_ms=elapsed * 1000,
+                started_at=started_at,
             )
             return "pass", ""
         self._on_review_failure(
             f"无法解析审阅输出（模型任务={task_name}）: "
             f"{self._truncate(review_text, 120)}"
         )
-        self._write_review_record(
+        await self._write_review_record(
             session_id, messages,
             verdict="fail", review_reason=f"无法解析审阅输出: {self._truncate(review_text, 200)}",
             llm_result=result, task_name=task_name,
             elapsed_ms=(time.perf_counter() - started) * 1000,
+            started_at=started_at,
         )
         return "fail", ""
 
@@ -1237,14 +1249,63 @@ class FilterSamaPlugin(MaiBotPlugin):
         normalized = cls._SAFE_DIR_NAME_RE.sub("_", str(value or "").strip()).strip("._")
         return normalized or "unknown"
 
-    def _review_record_dir(self, session_id: str) -> Path:
+    @classmethod
+    def _normalize_platform_name(cls, platform: str) -> str:
+        """平台目录名规范化，对齐宿主 preview_path_utils.normalize_platform_name。"""
+        normalized = str(platform or "").strip().lower()
+        return cls._normalize_record_name(cls._PLATFORM_ALIASES.get(normalized, normalized))
+
+    @classmethod
+    def _build_session_dir_name(cls, stream: dict[str, Any]) -> str:
+        """按宿主 build_preview_chat_dir_name 的会话分支拼会话目录名。
+
+        页面按「平台_聊天类型_目标ID」格式拆解目录名解析真实聊天流，
+        目录名对齐后审阅记录的会话与宿主自己的记录同显示。
+        """
+        platform = cls._normalize_platform_name(str(stream.get("platform") or ""))
+        if stream.get("is_group_session") and str(stream.get("group_id") or "").strip():
+            return f"{platform}_group_{cls._normalize_record_name(str(stream.get('group_id')))}"
+        user_id = str(stream.get("user_id") or "").strip()
+        if user_id:
+            return f"{platform}_private_{cls._normalize_record_name(user_id)}"
+        return "unknown_chat"
+
+    async def _resolve_session_display_name(self, session_id: str) -> str:
+        """解析会话目录名：缓存命中直接返回，未命中拉一次全量聊天流重建。
+
+        SDK 的能力归一化把 chat.get_all_streams 的返回剥成纯流列表
+        （失败时返回含 success=False 的字典）。解析失败（能力调用异常、
+        返回失败或流列表里找不到该会话）时回退规范化 session_id，
+        下次未命中再拉。重建只发生在会话首次送审，已见会话全部走缓存。
+        """
+        raw_session_id = str(session_id or "").strip()
+        if not raw_session_id:
+            return "unknown"
+        cached = self._session_display_map.get(raw_session_id)
+        if cached is not None:
+            return cached
+        try:
+            result = await self.ctx.chat.get_all_streams(platform="all_platforms")
+        except Exception:
+            return self._normalize_record_name(raw_session_id)
+        streams = result if isinstance(result, list) else []
+        for stream in streams:
+            if isinstance(stream, dict) and str(stream.get("session_id") or "").strip():
+                self._session_display_map[str(stream.get("session_id"))] = (
+                    self._build_session_dir_name(stream)
+                )
+        return self._session_display_map.get(raw_session_id) or self._normalize_record_name(
+            raw_session_id
+        )
+
+    def _review_record_dir(self, session_dir_name: str) -> Path:
         """定位审阅记录目录：配置覆盖优先，否则自动定位宿主实例目录。
 
         自动定位两级回退：MAIBOT_INSTANCE_DIR 环境变量（实例部署时由宿主
         设置并传入 Runner 子进程）；缺失时按插件部署位置上推两级
         （<实例目录>/plugins/<插件目录>/plugin.py → parents[2]）。
         """
-        session_dir = self._normalize_record_name(session_id)
+        session_dir = self._normalize_record_name(session_dir_name)
         override = self._get_review_record_dir_override()
         if override:
             return Path(override).expanduser().resolve() / session_dir
@@ -1269,13 +1330,16 @@ class FilterSamaPlugin(MaiBotPlugin):
         llm_result: Optional[dict[str, Any]],
         task_name: str,
         elapsed_ms: float,
+        started_at: str,
     ) -> dict[str, Any]:
         """组装一条推理过程页可消费的审阅记录 JSON。
 
         键结构对齐宿主消费端：metadata 让列表与详情页显示模型名、耗时与
         token 数（reasoning_process 的 _extract_prompt_metadata 直读该键）；
         output_items 用 AssistantMessageItem 形态让列表页显示模型返回摘要；
-        三条请求消息原文在 messages 键下。
+        三条请求消息原文在 messages 键下；generation_attempts 让
+        Provider 调用诊断面板渲染基础诊断条（插件侧只有模型名、状态、
+        耗时可填，provider 名与 wire 载荷能力层不提供，留空）。
         """
         result = llm_result if isinstance(llm_result, dict) else {}
         metadata: dict[str, Any] = {
@@ -1305,9 +1369,25 @@ class FilterSamaPlugin(MaiBotPlugin):
                     "parts": [{"type": "text", "text": response_text}],
                 }
             ]
+        payload["generation_attempts"] = [
+            {
+                "attempt_id": f"{uuid.uuid4().hex}:1",
+                "workflow_purpose": "filter_sama.llm_review",
+                "workflow_attempt": 1,
+                "provider_attempt": 1,
+                "model_attempt": 1,
+                # 状态描述模型调用本身：拿到响应就是成功（解析失败属于
+                # 插件侧判定链路，看 metadata.verdict 与 review_reason），
+                # 调用异常与空响应是失败
+                "status": "succeeded" if response_text else "failed",
+                "started_at": started_at,
+                "duration_ms": elapsed_ms,
+                "model": str(result.get("model_name") or "") or task_name,
+            }
+        ]
         return payload
 
-    def _write_review_record(
+    async def _write_review_record(
         self,
         session_id: str,
         messages: list[dict[str, str]],
@@ -1317,33 +1397,79 @@ class FilterSamaPlugin(MaiBotPlugin):
         llm_result: Optional[dict[str, Any]],
         task_name: str,
         elapsed_ms: float,
+        started_at: str,
     ) -> None:
         """把一次审阅调用写入宿主推理过程目录，供 WebUI 推理过程页查看。
 
-        写盘失败时记一条日志并停写（重试要等配置热更新或插件重载），
-        不影响审阅链路本身的判定。
+        文件名用纯毫秒时间戳（对齐宿主记录命名，关联步骤端点校验
+        stem.isdigit），同毫秒重名时递增毫秒。写盘失败时记一条日志并停写
+        （重试要等配置热更新或插件重载），不影响审阅链路本身的判定。
         """
         if not self._review_record_enabled() or self._record_write_disabled:
             return
         try:
-            record_dir = self._review_record_dir(session_id)
+            session_dir_name = await self._resolve_session_display_name(session_id)
+            record_dir = self._review_record_dir(session_dir_name)
             record_dir.mkdir(parents=True, exist_ok=True)
             payload = self._build_review_record_payload(
                 session_id, messages,
                 verdict=verdict, review_reason=review_reason,
                 llm_result=llm_result, task_name=task_name,
-                elapsed_ms=elapsed_ms,
+                elapsed_ms=elapsed_ms, started_at=started_at,
             )
-            file_name = f"{int(time.time() * 1000)}-{uuid.uuid4().hex}.json"
-            (record_dir / file_name).write_text(
+            stem = int(time.time() * 1000)
+            while (record_dir / f"{stem}.json").exists():
+                stem += 1
+            (record_dir / f"{stem}.json").write_text(
                 json.dumps(payload, ensure_ascii=False, indent=2),
                 encoding="utf-8",
             )
+            self._trim_review_records(record_dir)
         except OSError as exc:
             self._record_write_disabled = True
             self.ctx.logger.warning(
                 f"[Filter-sama] 审阅记录写盘失败，暂停写入（配置热更新或插件重载后恢复）: {exc}"
             )
+
+    def _get_record_retention(self) -> int:
+        """读取每聊天流保留条数，下限 1（对齐宿主 _get_max_preview_groups_per_chat）。"""
+        try:
+            return max(1, int(self.config.llm_review.record_retention_per_chat))
+        except Exception:
+            return 256
+
+    @staticmethod
+    def _collect_overflow_review_records(names: list[str], keep: int) -> list[str]:
+        """从会话目录的 .json 文件名列表算出超出上限应删的最旧文件名。
+
+        文件名以毫秒时间戳开头，按文件名排序等价按时间排序（对齐宿主
+        _trim_overflow，无需为每个文件查询修改时间）。
+        """
+        if keep <= 0 or len(names) <= keep:
+            return []
+        return sorted(names)[: len(names) - keep]
+
+    def _trim_review_records(self, record_dir: Path) -> None:
+        """写盘后修剪该会话目录，恰好保留上限条数。
+
+        只扫描本插件的 llm_review 会话目录；主程序自己的容量管理
+        不波及外来目录，修剪由插件自己完成。
+        """
+        keep = self._get_record_retention()
+        try:
+            with os.scandir(record_dir) as entries:
+                names = [
+                    entry.name
+                    for entry in entries
+                    if entry.is_file() and entry.name.endswith(".json")
+                ]
+        except FileNotFoundError:
+            return
+        for name in self._collect_overflow_review_records(names, keep):
+            try:
+                (record_dir / name).unlink()
+            except FileNotFoundError:
+                pass
 
     @classmethod
     def _parse_review_verdict(cls, review_text: str) -> tuple[str, str]:

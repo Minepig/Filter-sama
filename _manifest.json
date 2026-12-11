@@ -27,7 +27,8 @@
   "capabilities": [
     "send.text",
     "llm.generate",
-    "llm.get_available_models"
+    "llm.get_available_models",
+    "chat.get_all_streams"
   ],
   "i18n": {
     "default_locale": "zh-CN"
