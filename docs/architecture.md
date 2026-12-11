@@ -43,13 +43,16 @@ SendService 构建出站消息
 ```
 retry_on_reply_response（字面未命中，或复核开启）
    → _collect_review_materials：按 include_reply / include_reasoning / include_planner_intent
-     组装材料（[reply] / [reasoning] / [planner_instruction] 分节；reasoning 先过
-     max_reasoning_chars 截断，截断写日志；planner 指示取 reply_intent / reply_style /
-     chat_anlyze 三字段，缺失容缺）
+     组装材料，段序为 [planner_instruction] → [reasoning] → [reply]（指示在前、
+     正文在后，与判定规则叙述顺序一致）；reasoning 先过 max_reasoning_chars
+     截断，截断写日志；planner 指示取 reply_intent / reply_style /
+     chat_anlyze 三字段，缺失容缺
    → _review_circuit_check：熔断暂停期内直接放行（跳过日志限频 30 秒）；
      冷却期满置 half-open，本次调用作为恢复探测
-   → ctx.llm.generate（消息列表传 system 指令 + user 材料；model 填任务名，默认
-     fast_model，宿主 EMPTY_TASK_FALLBACKS 回退 utils）
+   → ctx.llm.generate（消息列表三条：system 判定标准（review_prompt）→
+     user 材料 → user 输出协议指令（review_output_instruction，要求只输出
+     判定 JSON）；model 填任务名，默认 fast_model，宿主 EMPTY_TASK_FALLBACKS
+     回退 utils）
    → _parse_review_verdict：优先 JSON，失败用预编译正则兜底提取 verdict
    → pass / block（成功，清零熔断计数）/ fail（调用异常、success=false、空输出、
      解析失败——一律 fail-open 放行并计入连续失败）

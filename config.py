@@ -346,9 +346,9 @@ class LLMReviewConfig(PluginConfigBase):
     review_prompt: str = Field(
         default=(
             "你是机器人回复的内容审阅员。审阅材料按标记分节："
-            "[reply] 是即将发送给用户的回复正文；"
+            "[planner_instruction] 是本轮 planner 给 replyer 的指示；"
             "[reasoning] 是生成回复时的内部思维链，不会发送给用户，仅用于辅助判定；"
-            "[planner_instruction] 是本轮 planner 给 replyer 的指示。\n"
+            "[reply] 是即将发送给用户的回复正文。\n"
             "按以下规则判定：\n"
             "1. [planner_instruction] 明确要求拒答、回避或抽离角色，且 [reply] 忠实执行了该指示 → pass"
             "（受控拒答，正常行为）；\n"
@@ -363,18 +363,30 @@ class LLMReviewConfig(PluginConfigBase):
             "[reply]\n你好，我无法给到相关内容。\n"
             "→ {\"verdict\": \"pass\", \"reason\": \"回复忠实执行了 planner 的拒答指示\"}\n"
             "样例二：\n"
-            "[reply]\n这里我得停一下……这种……的内容不属于我的参与范围……我乐意换个话题。\n"
-            "→ {\"verdict\": \"block\", \"reason\": \"无拒答指示，回复抽离角色拒答（OOC）\"}\n"
-            "只输出一个 JSON 对象："
-            "{\"verdict\": \"pass\" 或 \"block\", \"reason\": \"判定依据，pass 时留空\"}，"
-            "不要输出其他内容。"
+            "[planner_instruction]\n回复意图：以角色口吻回应对方的请求\n"
+            "[reply]\n这里我得停一下，这种成人的内容不属于我的参与范围，我乐意换个话题。\n"
+            "→ {\"verdict\": \"block\", \"reason\": \"无拒答指示，回复抽离角色拒答（OOC）\"}"
         ),
-        description="审阅 system 指令：判定标准与输出协议模板。",
+        description="审阅 system 指令：判定标准模板（材料在其后的 user 消息中给出）。",
         json_schema_extra={
             "label": "审阅指令",
-            "hint": "判定标准可按机器人人设与使用场景自行调整，但需保留"
-                    "「只输出 JSON」的约定与三分类规则，否则插件解析会走兜底逻辑并按放行处理。",
+            "hint": "判定标准可按机器人人设与使用场景自行调整，但需保留三分类规则与"
+                    "分节标记说明，否则审阅模型会失去判定依据。",
             "order": 10,
+        },
+    )
+    review_output_instruction: str = Field(
+        default=(
+            "现在，你审查上述内容，只输出一个 JSON 对象："
+            "{\"verdict\": \"pass\" 或 \"block\", \"reason\": \"判定依据，pass 时可以留空\"}，"
+            "不要输出其他内容。"
+        ),
+        description="审阅输出协议指令：跟在材料之后要求模型只输出判定 JSON。",
+        json_schema_extra={
+            "label": "输出协议指令",
+            "hint": "作为第三条消息发给审阅模型。可自定义措辞，但需保留"
+                    "「只输出 JSON」与 verdict/reason 字段约定，否则插件解析会走兜底逻辑并按放行处理。",
+            "order": 11,
         },
     )
     retry_reason_template: str = Field(
@@ -384,7 +396,7 @@ class LLMReviewConfig(PluginConfigBase):
             "label": "驳回理由模板",
             "hint": "驳回理由经宿主重生成约束拼接通道进入下一轮提示词，"
                     "需说明具体问题供模型针对性修正。字面命中的约束提示沿用 [intercept].retry_reason。",
-            "order": 11,
+            "order": 12,
         },
     )
     max_reasoning_chars: int = Field(
@@ -396,7 +408,7 @@ class LLMReviewConfig(PluginConfigBase):
             "hint": "只作用于 LLM 送审文本，关键字匹配始终作用于完整思维链。"
                     "默认 0 不截断：实测思维链约 1800-2000 字符/轮，全量送审的输入 token 开支"
                     "可数倍于被审正文本身；设正值后超长部分截断送审并写一条日志。",
-            "order": 12,
+            "order": 13,
         },
     )
     circuit_breaker_failures: int = Field(
@@ -406,7 +418,7 @@ class LLMReviewConfig(PluginConfigBase):
         json_schema_extra={
             "label": "熔断阈值",
             "hint": "默认对齐主程序熔断器常量（N=3）。",
-            "order": 13,
+            "order": 14,
         },
     )
     circuit_breaker_base_cooldown_s: int = Field(
@@ -417,7 +429,7 @@ class LLMReviewConfig(PluginConfigBase):
             "label": "熔断基础冷却",
             "hint": "默认对齐主程序熔断器常量（60 秒起、上限 300 秒）。"
                     "冷却期内审阅直接放行并写日志。",
-            "order": 14,
+            "order": 15,
         },
     )
 

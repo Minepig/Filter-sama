@@ -901,11 +901,15 @@ class FilterSamaPlugin(MaiBotPlugin):
         三部分各有独立开关：[llm_review].include_reply / include_reasoning /
         include_planner_intent。开关只决定审阅模型看到的材料范围，与关键字
         拦截环节相互独立；全部关闭或启用部分全为空时返回空串（不发起调用）。
-        思维链截断只作用于送审文本，关键字匹配始终作用于完整思维链。
+        段序按指示在前、正文在后排列（planner_instruction → reasoning →
+        reply），与判定规则的叙述顺序一致。思维链截断只作用于送审文本，
+        关键字匹配始终作用于完整思维链。
         """
         sections: list[str] = []
-        if self._review_include_reply() and text:
-            sections.append(f"[reply]\n{text}")
+        if self._review_include_intent():
+            intent = self._extract_planner_intent(reply_tool_args)
+            if intent:
+                sections.append(self._format_planner_intent(intent))
         if self._review_include_reasoning() and reasoning:
             clipped = reasoning
             limit = self._get_max_reasoning_chars()
@@ -916,10 +920,8 @@ class FilterSamaPlugin(MaiBotPlugin):
                     f"原文 {len(reasoning)} 字符 → 截断至 {limit} 字符"
                 )
             sections.append(f"[reasoning]\n{clipped}")
-        if self._review_include_intent():
-            intent = self._extract_planner_intent(reply_tool_args)
-            if intent:
-                sections.append(self._format_planner_intent(intent))
+        if self._review_include_reply() and text:
+            sections.append(f"[reply]\n{text}")
         return "\n\n".join(sections)
 
     # ── LLM 审阅 ──────────────────────────────────────────────────────
@@ -972,6 +974,13 @@ class FilterSamaPlugin(MaiBotPlugin):
         """读取审阅 system 指令模板。"""
         try:
             return str(self.config.llm_review.review_prompt or "").strip()
+        except Exception:
+            return ""
+
+    def _get_review_output_instruction(self) -> str:
+        """读取审阅输出协议指令（第三条消息）。"""
+        try:
+            return str(self.config.llm_review.review_output_instruction or "").strip()
         except Exception:
             return ""
 
@@ -1099,6 +1108,10 @@ class FilterSamaPlugin(MaiBotPlugin):
     async def _review_reply(self, materials: str) -> tuple[str, str]:
         """调用审阅模型判定，返回 (状态, 驳回理由)。
 
+        消息结构三条：system 放判定标准（[llm_review].review_prompt）；第一条
+        user 放分节材料（指示 → 思维链 → 正文）；第二条 user 放输出协议指令
+        （[llm_review].review_output_instruction）。
+
         状态：pass=通过；block=驳回（理由非空）；fail=链路失效（超时、调用
         异常、返回失败、解析失败），一律按放行处理（fail-open）并计入熔断。
         审阅调用本身无独立超时参数，耗时受宿主任务级模型配置约束；
@@ -1108,6 +1121,7 @@ class FilterSamaPlugin(MaiBotPlugin):
         messages = [
             {"role": "system", "content": self._get_review_prompt()},
             {"role": "user", "content": materials},
+            {"role": "user", "content": self._get_review_output_instruction()},
         ]
         started = time.perf_counter()
         try:

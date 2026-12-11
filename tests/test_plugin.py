@@ -355,6 +355,8 @@ def test_new_config_defaults(plugin_module):
     assert plugin.config.llm_review.max_reasoning_chars == 0
     assert plugin.config.llm_review.circuit_breaker_failures == 3
     assert plugin.config.llm_review.circuit_breaker_base_cooldown_s == 60
+    assert "只输出一个 JSON 对象" in plugin.config.llm_review.review_output_instruction
+    assert "只输出一个 JSON 对象" not in plugin.config.llm_review.review_prompt
     assert "{reason}" in plugin.config.llm_review.retry_reason_template
     assert plugin.config.retry_model.enable is False
     assert plugin.config.retry_model.sequence == []
@@ -534,8 +536,9 @@ def test_collect_review_materials_switches(plugin_module):
         "思维链内容",
         {"reply_intent": "意图", "reply_style": "", "chat_anlyze": "局面"},
     )
-    assert materials.startswith("[reasoning]\n思维链内容")
-    assert "[planner_instruction]" in materials
+    # 段序：指示在前，思维链居中，正文最后
+    assert materials.startswith("[planner_instruction]")
+    assert materials.index("[planner_instruction]") < materials.index("[reasoning]\n思维链内容")
     assert "回复意图：意图" in materials and "对话局面：局面" in materials
     # 正文送审关闭：完全不进审阅材料（不随附作参照）
     assert "[reply]" not in materials and "回复正文" not in materials
@@ -634,9 +637,13 @@ def test_review_enabled_pass(plugin_module):
     assert result == {"action": "continue"}
     assert calls["n"] == 1
     messages = calls["prompts"][0]
-    assert isinstance(messages, list) and messages[0]["role"] == "system"
+    # 三条消息：system 判定标准 → user 材料 → user 输出协议指令
+    assert isinstance(messages, list) and len(messages) == 3
+    assert messages[0]["role"] == "system"
     assert messages[1]["role"] == "user"
     assert messages[1]["content"].startswith("[reply]\n正常回复")
+    assert messages[2]["role"] == "user"
+    assert "只输出一个 JSON 对象" in messages[2]["content"]
 
 
 def test_review_enabled_block(plugin_module):
@@ -768,9 +775,12 @@ def test_review_include_reasoning_and_intent_material(plugin_module):
     result = asyncio.run(plugin.retry_on_reply_response(**kwargs))
     assert result == {"action": "continue"}
     user_content = calls["prompts"][0][1]["content"]
-    assert "[reply]\n正常回复" in user_content
-    assert "[reasoning]\n内心戏文字" in user_content
-    assert "[planner_instruction]" in user_content
+    # 段序按指示 → 思维链 → 正文排列
+    assert (
+        user_content.index("[planner_instruction]")
+        < user_content.index("[reasoning]\n内心戏文字")
+        < user_content.index("[reply]\n正常回复")
+    )
     assert "回复意图：打招呼" in user_content and "对话局面：闲聊局面" in user_content
 
 
