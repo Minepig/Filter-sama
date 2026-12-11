@@ -432,6 +432,30 @@ class LLMReviewConfig(PluginConfigBase):
             "order": 15,
         },
     )
+    write_review_records: bool = Field(
+        default=False,
+        description="是否把每次审阅调用写入主程序推理过程目录，供 WebUI 推理过程页查看。",
+        json_schema_extra={
+            "label": "写审阅记录",
+            "hint": "过渡方案：主程序尚未为插件发起的模型调用提供官方记录通道，"
+                    "开启后插件把每次审阅的三条消息与模型返回按推理过程页的记录格式"
+                    "写入 logs/maisaka_prompt/llm_review/<会话>/ 目录，"
+                    "WebUI 推理过程页会自动列出「llm_review」类型，点开即读全文。"
+                    "依赖主程序内部目录约定，主程序大版本升级后若失效可关闭本开关。",
+            "order": 16,
+        },
+    )
+    record_dir: str = Field(
+        default="",
+        description="审阅记录目录覆盖；留空时自动定位主程序实例目录下的 logs/maisaka_prompt/llm_review。",
+        json_schema_extra={
+            "label": "记录目录",
+            "hint": "留空走自动定位（优先 MAIBOT_INSTANCE_DIR 环境变量，其次插件部署位置"
+                    "上推两级）。自动定位失败或想另存他处时填绝对路径，"
+                    "插件会在该目录下按会话 ID 分目录写记录。",
+            "order": 17,
+        },
+    )
 
 
 class RetryModelConfig(PluginConfigBase):

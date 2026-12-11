@@ -60,6 +60,28 @@ retry_on_reply_response（字面未命中，或复核开启）
      按重开次数翻倍、上限 300 秒；恢复探测失败则翻倍重开
 ```
 
+### 审阅记录落盘（[llm_review].write_review_records，过渡方案）
+
+```
+_review_reply 每个出口（pass / block / fail 全形态）
+   → _write_review_record：[llm_review].write_review_records 开启时把
+     _build_review_record_payload 组装的 JSON 写入
+     <实例目录>/logs/maisaka_prompt/llm_review/<规范化 session_id>/{毫秒}-{uuid}.json
+   → WebUI 推理过程页目录扫描自动列出 llm_review 类型；metadata 键让
+     列表/详情显示模型名、耗时、token 数与判定结论；output_items 用
+     AssistantMessageItem 形态生成列表摘要
+   → 实例目录定位：record_dir 配置覆盖 > MAIBOT_INSTANCE_DIR 环境变量 >
+     插件部署位置上推两级（宿主源码 paths.py：第三方插件固定在
+     <实例>/plugins/ 下）；写盘失败记一条日志并停写，热更新或重载后恢复
+```
+
+定位依据（1.4.10 源码核实）：推理过程页的类型/会话/条目全部靠目录扫描
+（reasoning_process.py:528 `_list_stage_infos`）；JSON 记录的详情读取对
+metadata 键直读（:1083），外部记录的落盘先例是 POST /reasoning_process/import
+（:2257）。插件记录与宿主步骤的「关联步骤」不互通：trace_id 只在宿主进程
+ContextVar 内（插件运行于 Runner 子进程），已向官方仓库提 feature request
+（见 reports/maibot-plugin-llm-observability-feature-request-2026-12-11.md）。
+
 ### 重试换模型链路（[retry_model]，R11）
 
 ```
@@ -107,6 +129,7 @@ WebUI 保存配置 → `on_config_update(scope="self")` → `_compile_patterns()
 - **LLM 审阅 fail-open + 插件侧熔断**：审阅链路的一切失败形态（调用异常、`success=false`、空输出、解析失败）统一放行——审阅失效时机器人必须保持可用，出站拦截层的字面兜底仍在。宿主对 Hook 处理器失败另有进程级熔断（3 次失败跳过整个处理器），但插件在**审阅调用粒度**自实现了一套：只计审阅失败、判定可解析即清零，冷却按重开次数翻倍、上限 300 秒、half-open 探测恢复——避免一次解析抖动就把整个过滤处理器熔断掉。两套熔断互相独立、参数默认对齐。
 - **复核与冲突优先级的语义**：`conflict_priority` 只作用于「字面命中 + 复核开启 + 审阅通过」的组合；keyword（默认）维持字面驳回，llm 用审阅通过推翻字面命中。字面未命中时的审阅驳回不受优先级影响（那是审阅的主场景）。审阅 fail（链路失效）不构成冲突，字面命中仍按字面处理。
 - **审阅模型任务名默认 fast_model**：宿主 `EMPTY_TASK_FALLBACKS` 让未分配模型的 `fast_model` 任务自动回退 `utils`（`utils_model.py:83-86`）；任务条目不存在时宿主调用直接报错，插件按 fail-open 放行并计入熔断计数。
+- **审阅记录落盘是宿主内部约定的临时依赖**：目录扫描消费不校验记录来源，插件的 JSON 只要带 metadata / messages / output_items 键即可被页面读取；但目录布局与消费键属于宿主私有实现，宿主大版本升级可能静默失效——因此做成默认关闭的独立开关，失败只停写不影响审阅判定，官方提供插件调用的记录通道后本功能可退役。
 - **重试换模型读不到宿主策略**：插件能力面拿不到回复任务的 model_list 与 selection_strategy，`[retry_model].sequence` 由使用者按宿主配置抄写、起始序号对插件内序列校验（加载期报错）；「轮流 / 随机静默忽略」退化为配置说明约束——指定模型在任何策略下都是排他选择，误启用时换模型仍会生效。附带行为：指定模型时该次尝试 `max_attempts=1`，API 级失败不回退其他模型（验收须覆盖）。
 - **`retry_reason` 留空语义**：Host 在 `retry_reason` 为空时重新生成但不追加约束句（纯重新采样）。默认值用中性文案而非「回复包含违禁内容」——因为拦截词覆盖不同质的失败模式（拒答话术的根因常在输入、思维链泄漏是格式问题），预设具体原因会误导模型。
 - **`error_policy=ErrorPolicy.SKIP`**：两个 Hook 出错只跳过本次检查，绝不阻断 MaiBot 主流程。

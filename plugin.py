@@ -55,8 +55,11 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
 import time
+import uuid
+from pathlib import Path
 from typing import Any, Optional
 
 from maibot_sdk import Command, HookHandler, MaiBotPlugin
@@ -110,6 +113,10 @@ class FilterSamaPlugin(MaiBotPlugin):
     # 审阅熔断冷却上限与暂停期跳过日志的限频间隔（对齐主程序熔断器常量）
     _REVIEW_COOLDOWN_MAX_S = 300.0
     _REVIEW_SKIP_LOG_INTERVAL_S = 30.0
+    # 审阅记录写入的推理过程类型目录名与文件名字符白名单（对齐宿主
+    # preview_path_utils.normalize_preview_name 的替换规则）
+    _REVIEW_RECORD_STAGE = "llm_review"
+    _SAFE_DIR_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
     def __init__(self) -> None:
         super().__init__()
@@ -123,6 +130,9 @@ class FilterSamaPlugin(MaiBotPlugin):
         self._review_opened_until = 0.0
         self._review_half_open = False
         self._review_skip_log_at = 0.0
+        # 审阅记录写盘故障标志：一次写失败后停写（避免每轮刷错误日志），
+        # 配置热更新时重置重试
+        self._record_write_disabled = False
 
     # ── 生命周期 ───────────────────────────────────────────────────────
 
@@ -187,6 +197,7 @@ class FilterSamaPlugin(MaiBotPlugin):
             self._compile_patterns()
             self._compile_reasoning_patterns()
             self._validate_retry_model_config()
+            self._record_write_disabled = False
             self.ctx.logger.info(
                 f"[Filter-sama] 配置已热更新: {len(self._get_keywords())} 条提示词, "
                 f"模式={self._get_match_mode()}, "
@@ -316,7 +327,7 @@ class FilterSamaPlugin(MaiBotPlugin):
                 text, reasoning, kwargs.get("reply_tool_args")
             )
             if materials and not self._review_circuit_check():
-                review_status, llm_reason = await self._review_reply(materials)
+                review_status, llm_reason = await self._review_reply(materials, session_id)
 
         # ── 合并判定 ──
         block = False
@@ -1105,7 +1116,7 @@ class FilterSamaPlugin(MaiBotPlugin):
                 f"冷却 {cooldown:.0f} 秒，期间审阅直接放行"
             )
 
-    async def _review_reply(self, materials: str) -> tuple[str, str]:
+    async def _review_reply(self, materials: str, session_id: str) -> tuple[str, str]:
         """调用审阅模型判定，返回 (状态, 驳回理由)。
 
         消息结构三条：system 放判定标准（[llm_review].review_prompt）；第一条
@@ -1116,6 +1127,9 @@ class FilterSamaPlugin(MaiBotPlugin):
         异常、返回失败、解析失败），一律按放行处理（fail-open）并计入熔断。
         审阅调用本身无独立超时参数，耗时受宿主任务级模型配置约束；
         处理器整体超时由 HookHandler 声明的 timeout_ms=15000 兜底。
+
+        每个出口（含失效形态）都先写审阅记录再返回，供 WebUI 推理过程页
+        查看完整调用内容；session_id 用于记录的会话分目录。
         """
         task_name = self._get_review_model()
         messages = [
@@ -1133,17 +1147,35 @@ class FilterSamaPlugin(MaiBotPlugin):
             )
         except Exception as exc:
             self._on_review_failure(f"llm.generate 异常（模型任务={task_name}）: {exc}")
+            self._write_review_record(
+                session_id, messages,
+                verdict="fail", review_reason=f"llm.generate 异常: {exc}",
+                llm_result=None, task_name=task_name,
+                elapsed_ms=(time.perf_counter() - started) * 1000,
+            )
             return "fail", ""
 
         if not isinstance(result, dict) or result.get("success") is not True:
             detail = result.get("error") or result.get("reasoning") or "未知错误" \
                 if isinstance(result, dict) else "返回类型异常"
             self._on_review_failure(f"llm.generate 失败（模型任务={task_name}）: {detail}")
+            self._write_review_record(
+                session_id, messages,
+                verdict="fail", review_reason=f"llm.generate 失败: {detail}",
+                llm_result=result, task_name=task_name,
+                elapsed_ms=(time.perf_counter() - started) * 1000,
+            )
             return "fail", ""
 
         review_text = str(result.get("response") or "").strip()
         if not review_text:
             self._on_review_failure(f"审阅模型返回空内容（模型任务={task_name}）")
+            self._write_review_record(
+                session_id, messages,
+                verdict="fail", review_reason="审阅模型返回空内容",
+                llm_result=result, task_name=task_name,
+                elapsed_ms=(time.perf_counter() - started) * 1000,
+            )
             return "fail", ""
 
         verdict, reason = self._parse_review_verdict(review_text)
@@ -1154,18 +1186,164 @@ class FilterSamaPlugin(MaiBotPlugin):
                 f"[Filter-sama] LLM 审阅驳回（模型任务={task_name}, "
                 f"耗时 {elapsed:.2f}s）: {reason}"
             )
+            self._write_review_record(
+                session_id, messages,
+                verdict="block", review_reason=reason or "审阅模型未给出原因",
+                llm_result=result, task_name=task_name, elapsed_ms=elapsed * 1000,
+            )
             return "block", reason or "审阅模型未给出原因"
         if verdict == "pass":
             self._on_review_success()
             self._log(
                 f"[Filter-sama] LLM 审阅通过（模型任务={task_name}, 耗时 {elapsed:.2f}s）"
             )
+            self._write_review_record(
+                session_id, messages,
+                verdict="pass", review_reason="",
+                llm_result=result, task_name=task_name, elapsed_ms=elapsed * 1000,
+            )
             return "pass", ""
         self._on_review_failure(
             f"无法解析审阅输出（模型任务={task_name}）: "
             f"{self._truncate(review_text, 120)}"
         )
+        self._write_review_record(
+            session_id, messages,
+            verdict="fail", review_reason=f"无法解析审阅输出: {self._truncate(review_text, 200)}",
+            llm_result=result, task_name=task_name,
+            elapsed_ms=(time.perf_counter() - started) * 1000,
+        )
         return "fail", ""
+
+    # ── 审阅记录落盘（WebUI 推理过程页查看的过渡方案）────────────────
+
+    def _review_record_enabled(self) -> bool:
+        """读取审阅记录写盘开关（防御旧配置格式）。"""
+        try:
+            return bool(self.config.llm_review.write_review_records)
+        except Exception:
+            return False
+
+    def _get_review_record_dir_override(self) -> str:
+        """读取记录目录覆盖配置，留空表示自动定位。"""
+        try:
+            return str(self.config.llm_review.record_dir or "").strip()
+        except Exception:
+            return ""
+
+    @classmethod
+    def _normalize_record_name(cls, value: str) -> str:
+        """按宿主预览目录名的字符白名单规范化会话目录名。"""
+        normalized = cls._SAFE_DIR_NAME_RE.sub("_", str(value or "").strip()).strip("._")
+        return normalized or "unknown"
+
+    def _review_record_dir(self, session_id: str) -> Path:
+        """定位审阅记录目录：配置覆盖优先，否则自动定位宿主实例目录。
+
+        自动定位两级回退：MAIBOT_INSTANCE_DIR 环境变量（实例部署时由宿主
+        设置并传入 Runner 子进程）；缺失时按插件部署位置上推两级
+        （<实例目录>/plugins/<插件目录>/plugin.py → parents[2]）。
+        """
+        session_dir = self._normalize_record_name(session_id)
+        override = self._get_review_record_dir_override()
+        if override:
+            return Path(override).expanduser().resolve() / session_dir
+        instance_root = os.environ.get("MAIBOT_INSTANCE_DIR") or str(
+            Path(__file__).resolve().parents[2]
+        )
+        return (
+            Path(instance_root)
+            / "logs"
+            / "maisaka_prompt"
+            / self._REVIEW_RECORD_STAGE
+            / session_dir
+        )
+
+    def _build_review_record_payload(
+        self,
+        session_id: str,
+        messages: list[dict[str, str]],
+        *,
+        verdict: str,
+        review_reason: str,
+        llm_result: Optional[dict[str, Any]],
+        task_name: str,
+        elapsed_ms: float,
+    ) -> dict[str, Any]:
+        """组装一条推理过程页可消费的审阅记录 JSON。
+
+        键结构对齐宿主消费端：metadata 让列表与详情页显示模型名、耗时与
+        token 数（reasoning_process 的 _extract_prompt_metadata 直读该键）；
+        output_items 用 AssistantMessageItem 形态让列表页显示模型返回摘要；
+        三条请求消息原文在 messages 键下。
+        """
+        result = llm_result if isinstance(llm_result, dict) else {}
+        metadata: dict[str, Any] = {
+            "plugin": "com.valleywinds.filter-sama",
+            "request_source": "plugin.com.valleywinds.filter-sama:llm_review",
+            "workflow_purpose": "filter_sama.llm_review",
+            "session_id": session_id,
+            "model_name": str(result.get("model_name") or "") or task_name,
+            "duration_ms": elapsed_ms,
+            "verdict": verdict,
+            "review_reason": review_reason,
+        }
+        for token_key in ("prompt_tokens", "completion_tokens", "total_tokens"):
+            token_value = result.get(token_key)
+            if isinstance(token_value, int):
+                metadata[token_key] = token_value
+        payload: dict[str, Any] = {
+            "metadata": metadata,
+            "messages": messages,
+            "output_items": [],
+        }
+        response_text = str(result.get("response") or "").strip()
+        if response_text:
+            payload["output_items"] = [
+                {
+                    "item_type": "AssistantMessageItem",
+                    "parts": [{"type": "text", "text": response_text}],
+                }
+            ]
+        return payload
+
+    def _write_review_record(
+        self,
+        session_id: str,
+        messages: list[dict[str, str]],
+        *,
+        verdict: str,
+        review_reason: str,
+        llm_result: Optional[dict[str, Any]],
+        task_name: str,
+        elapsed_ms: float,
+    ) -> None:
+        """把一次审阅调用写入宿主推理过程目录，供 WebUI 推理过程页查看。
+
+        写盘失败时记一条日志并停写（重试要等配置热更新或插件重载），
+        不影响审阅链路本身的判定。
+        """
+        if not self._review_record_enabled() or self._record_write_disabled:
+            return
+        try:
+            record_dir = self._review_record_dir(session_id)
+            record_dir.mkdir(parents=True, exist_ok=True)
+            payload = self._build_review_record_payload(
+                session_id, messages,
+                verdict=verdict, review_reason=review_reason,
+                llm_result=llm_result, task_name=task_name,
+                elapsed_ms=elapsed_ms,
+            )
+            file_name = f"{int(time.time() * 1000)}-{uuid.uuid4().hex}.json"
+            (record_dir / file_name).write_text(
+                json.dumps(payload, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        except OSError as exc:
+            self._record_write_disabled = True
+            self.ctx.logger.warning(
+                f"[Filter-sama] 审阅记录写盘失败，暂停写入（配置热更新或插件重载后恢复）: {exc}"
+            )
 
     @classmethod
     def _parse_review_verdict(cls, review_text: str) -> tuple[str, str]:

@@ -16,6 +16,7 @@ import asyncio
 import copy
 import json
 import sys
+from pathlib import Path
 
 import pytest
 from maibot_sdk.context import PluginContext
@@ -1010,3 +1011,116 @@ def test_review_test_clean_reply_reports_pass(plugin_module):
     )
     assert success is True
     assert "放行" in sent[0]
+
+
+# ── 审阅记录构造（WebUI 推理过程页查看的过渡方案）─────────────────────
+#
+# 说明：记录的写盘环节（mkdir + write_text）在真机上验证（部署后看
+# logs/maisaka_prompt/llm_review/ 出现的 JSON 与 WebUI 推理过程页）；
+# 本地沙箱对测试进程新建目录的访问不稳定，离线测试断言记录 JSON 的
+# 全部结构与目录定位纯逻辑，不做文件 IO。
+
+def _llm_full_response(verdict, reason=""):
+    """带模型名与 token 计数的完整能力响应，贴近宿主 to_capability_payload。"""
+    return {
+        "success": True,
+        "response": json.dumps({"verdict": verdict, "reason": reason}),
+        "reasoning": "",
+        "model_name": "glm-5.3-flash",
+        "prompt_tokens": 120,
+        "completion_tokens": 12,
+        "total_tokens": 132,
+    }
+
+
+def test_review_record_payload_pass(plugin_module):
+    """pass 判定的记录结构：三条消息、metadata 与 token 数齐全。"""
+    config = copy.deepcopy(FULL_CONFIG)
+    config["llm_review"] = _review_config(include_reply=True)
+    plugin = make_plugin(plugin_module, config)
+    messages = [
+        {"role": "system", "content": plugin._get_review_prompt()},
+        {"role": "user", "content": "[reply]\n正常回复"},
+        {"role": "user", "content": plugin._get_review_output_instruction()},
+    ]
+    data = plugin._build_review_record_payload(
+        "65d1db42048b9a9900df932357cce937", messages,
+        verdict="pass", review_reason="",
+        llm_result=_llm_full_response("pass"), task_name="fast_model",
+        elapsed_ms=850.0,
+    )
+    # 三条消息原样进记录
+    assert [m["role"] for m in data["messages"]] == ["system", "user", "user"]
+    assert data["messages"][1]["content"].startswith("[reply]\n正常回复")
+    # metadata：模型名、耗时、判定与 token 数（页面列表/详情直接消费）
+    assert data["metadata"]["verdict"] == "pass"
+    assert data["metadata"]["model_name"] == "glm-5.3-flash"
+    assert data["metadata"]["duration_ms"] == 850.0
+    assert data["metadata"]["prompt_tokens"] == 120
+    assert data["metadata"]["completion_tokens"] == 12
+    assert data["metadata"]["total_tokens"] == 132
+    # output_items 用 AssistantMessageItem 形态，列表页可显示返回摘要
+    assert data["output_items"][0]["item_type"] == "AssistantMessageItem"
+    assert '"verdict": "pass"' in data["output_items"][0]["parts"][0]["text"]
+    # 记录可序列化（写盘时 json.dumps 的前提）
+    json.dumps(data, ensure_ascii=False)
+
+
+def test_review_record_payload_fail(plugin_module):
+    """fail 形态：模型名回退任务名、带失败原因、响应原文保留。"""
+    config = copy.deepcopy(FULL_CONFIG)
+    config["llm_review"] = _review_config(include_reply=True)
+    plugin = make_plugin(plugin_module, config)
+    messages = [{"role": "system", "content": "判定标准"}]
+    llm_result = {"success": True, "response": "不是 JSON", "model_name": ""}
+    data = plugin._build_review_record_payload(
+        "s1", messages,
+        verdict="fail", review_reason="无法解析审阅输出: 不是 JSON",
+        llm_result=llm_result, task_name="fast_model", elapsed_ms=120.0,
+    )
+    # 模型名缺失时回退任务名
+    assert data["metadata"]["model_name"] == "fast_model"
+    assert data["metadata"]["verdict"] == "fail"
+    assert "无法解析审阅输出" in data["metadata"]["review_reason"]
+    assert data["output_items"][0]["parts"][0]["text"] == "不是 JSON"
+    # 无 token 字段时 metadata 不携带 token 键
+    assert "prompt_tokens" not in data["metadata"]
+    # llm_result 为 None（调用异常）时响应段为空、模型名回退任务名
+    data2 = plugin._build_review_record_payload(
+        "s1", messages,
+        verdict="fail", review_reason="llm.generate 异常: 超时",
+        llm_result=None, task_name="fast_model", elapsed_ms=15000.0,
+    )
+    assert data2["output_items"] == []
+    assert data2["metadata"]["model_name"] == "fast_model"
+
+
+def test_review_record_disabled_no_write(plugin_module):
+    """默认配置（开关关闭）下写记录函数直接短路，不产生任何目录。"""
+    plugin = make_plugin(plugin_module)
+    target_dir = plugin._review_record_dir("probe")
+    plugin._write_review_record(
+        "probe", [{"role": "system", "content": "x"}],
+        verdict="pass", review_reason="",
+        llm_result=None, task_name="fast_model", elapsed_ms=1.0,
+    )
+    assert not target_dir.exists()
+
+
+def test_review_record_dir_locate(plugin_module):
+    """目录定位：配置覆盖优先，空 session 回退 unknown，特殊字符规范化。"""
+    config = copy.deepcopy(FULL_CONFIG)
+    config["llm_review"] = _review_config(
+        include_reply=True, record_dir="override-root"
+    )
+    plugin = make_plugin(plugin_module, config)
+    override_root = Path("override-root").expanduser().resolve()
+    assert plugin._review_record_dir("正常会话 ID!") == override_root / "ID"
+    assert plugin._review_record_dir("") == override_root / "unknown"
+    # 无覆盖时走自动定位：插件目录上推两级的实例目录下
+    config2 = copy.deepcopy(FULL_CONFIG)
+    config2["llm_review"] = _review_config(include_reply=True)
+    plugin2 = make_plugin(plugin_module, config2)
+    auto = Path(str(plugin2._review_record_dir("s1")))
+    instance_root = Path(plugin_module.__file__).resolve().parents[2]
+    assert auto == instance_root / "logs" / "maisaka_prompt" / "llm_review" / "s1"
