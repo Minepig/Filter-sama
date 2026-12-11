@@ -44,13 +44,19 @@
   生成结果同样会经过 after_build_message 检查——命中拦截词即被本插件拦下，
   此时向会话补发一条「[已拦截]」提示，可用于联调验证整条过滤链路。
 - `/filter_test`（无参数）：回退到配置的 default_prompt 注入。
+- `/review_test <正文>`：不经真实聊天会话直测重试层审阅链路（关键字匹配、
+  reasoning 匹配、LLM 审阅）。参数支持 JSON 对象（键 response / reasoning /
+  reply_intent / reply_style / chat_anlyze）以覆盖全部送审材料，非 JSON 时
+  整体视为回复正文；判定结果发回会话，被测文本本身不发送。
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
+import time
 from typing import Any, Optional
 
 from maibot_sdk import Command, HookHandler, MaiBotPlugin
@@ -81,33 +87,60 @@ class FilterSamaPlugin(MaiBotPlugin):
     - on_config_update: 配置热更新（scope="self"）时重编译正则
 
     HookHandler:
-    - maisaka.replyer.after_response: BLOCKING，回复命中提示词时请求重新生成
+    - maisaka.replyer.after_response: BLOCKING，回复过正文匹配、reasoning
+      匹配与 LLM 审阅三级判定，任一环节驳回即请求重新生成
       （受 [intercept] retry_count 约束，宿主另有硬上限 3）
+    - maisaka.replyer.before_request: BLOCKING，[retry_model] 启用时按
+      重试序号指定本次重试使用的模型
     - send_service.after_build_message: BLOCKING 拦截，命中提示词即 abort
       （重试额度用尽后的兜底，也是非回复链出站消息的唯一拦截点）
 
     Command（配置 [command] enabled=true 后启用）:
     - /filter_test: 跳过 planner，把参数直接喂给 reply 模型生成并发送
+    - /review_test: 直测重试层审阅链路（不发送被测文本，返回判定结果）
     """
 
     config_model = FilterSamaSettings
 
+    # 宿主 replyer 对 hook 重试的硬编码上限（maisaka_generator_base.py 的
+    # REPLYER_MAX_HOOK_RETRIES）；[retry_model] 的键约束以此为界
+    _REPLYER_MAX_HOOK_RETRIES = 3
+    # 审阅判定 JSON 兜底正则：模型输出不规范时提取 verdict 字段
+    _REVIEW_VERDICT_RE = re.compile(r'"verdict"\s*:\s*"(pass|block)"')
+    # 审阅熔断冷却上限与暂停期跳过日志的限频间隔（对齐主程序熔断器常量）
+    _REVIEW_COOLDOWN_MAX_S = 300.0
+    _REVIEW_SKIP_LOG_INTERVAL_S = 30.0
+
     def __init__(self) -> None:
         super().__init__()
         self._compiled_patterns: list[tuple[str, "re.Pattern[str]"]] = []
+        self._reasoning_patterns: list[tuple[str, "re.Pattern[str]"]] = []
         self._validation_task: Optional["asyncio.Task[Any]"] = None
+        # LLM 审阅插件侧熔断状态（对齐主程序熔断器：阈值 3、冷却 60 秒起、
+        # 按重开次数翻倍、上限 300 秒；参数可经 [llm_review].circuit_breaker_* 配置）
+        self._review_failures = 0
+        self._review_cooldown_level = 0
+        self._review_opened_until = 0.0
+        self._review_half_open = False
+        self._review_skip_log_at = 0.0
 
     # ── 生命周期 ───────────────────────────────────────────────────────
 
     async def on_load(self) -> None:
-        """插件加载时执行：预编译正则缓存，异步校验 reply 模型任务名。"""
+        """插件加载时执行：预编译正则缓存，校验重试换模型配置，异步校验 reply 模型任务名。"""
         self._compile_patterns()
+        self._compile_reasoning_patterns()
+        self._validate_retry_model_config()
         self.ctx.logger.info(
             f"[Filter-sama] 插件已加载: {len(self._get_keywords())} 条提示词, "
             f"模式={self._get_match_mode()}, "
             f"大小写={'区分' if self._is_case_sensitive() else '忽略'}, "
             f"重试={self._get_retry_count()}次, "
-            f"/filter_test 命令={'开启' if self._command_enabled() else '关闭'}"
+            f"reasoning 匹配={'开启(' + str(len(self._get_reasoning_keywords())) + ' 条词, '
+                + self._get_reasoning_on_hit() + ')' if self._reasoning_enabled() else '关闭'}, "
+            f"LLM 审阅={'开启' if self._review_enabled() else '关闭'}, "
+            f"重试换模型={'开启' if self._retry_model_enabled() else '关闭'}, "
+            f"直测命令={'开启' if self._command_enabled() else '关闭'}"
         )
         if self._command_enabled():
             self._validation_task = asyncio.create_task(self._warn_if_model_missing())
@@ -142,6 +175,7 @@ class FilterSamaPlugin(MaiBotPlugin):
             except (asyncio.CancelledError, Exception):
                 pass
         self._compiled_patterns.clear()
+        self._reasoning_patterns.clear()
         self.ctx.logger.info("[Filter-sama] 插件已卸载")
 
     async def on_config_update(
@@ -151,9 +185,12 @@ class FilterSamaPlugin(MaiBotPlugin):
         del config_data
         if scope == "self":
             self._compile_patterns()
+            self._compile_reasoning_patterns()
+            self._validate_retry_model_config()
             self.ctx.logger.info(
                 f"[Filter-sama] 配置已热更新: {len(self._get_keywords())} 条提示词, "
-                f"模式={self._get_match_mode()}"
+                f"模式={self._get_match_mode()}, "
+                f"LLM 审阅={'开启' if self._review_enabled() else '关闭'}"
             )
         return None
 
@@ -199,16 +236,26 @@ class FilterSamaPlugin(MaiBotPlugin):
     @HookHandler(
         "maisaka.replyer.after_response",
         name="filter_sama_retry",
-        description="回复命中过滤提示词时请求重新生成，重试额度用尽后放行交由出站拦截兜底",
+        description="回复先过正文与思维链关键字匹配，再按开关交 LLM 审阅（三分类判别）；"
+        "任一环节驳回时请求重新生成，重试额度用尽后放行交由出站拦截兜底",
         mode=HookMode.BLOCKING,
         order=HookOrder.EARLY,
+        timeout_ms=15000,
         error_policy=ErrorPolicy.SKIP,
     )
     async def retry_on_reply_response(self, **kwargs: Any) -> dict[str, Any]:
-        """回复生成后（尚未发出）执行过滤检查，命中时请求 Host 重新生成。
+        """回复生成后（尚未发出）执行三级过滤检查。
+
+        第一级：回复正文关键字 / 正则匹配（[intercept] 词表，确定性、零成本）；
+        第二级：思维链独立关键字匹配（[reasoning]，命中动作 retry / log_only，
+        默认仅记录）；
+        第三级：LLM 语义审阅（[llm_review]，材料为启用的送审部分——正文 /
+        思维链 / planner 指示各有独立开关，字面命中默认不送审、可配置复核）。
 
         kwargs 关键字段（Host 传入，均为只读入参）：
         - response: 回复正文纯文本（兼容只读投影）
+        - output_items: replyer 模型输出的序列化 Items（含思维链 ReasoningItem）
+        - reply_tool_args: planner 给 replyer 的指示字段（reply_intent 等）
         - session_id: 会话 ID
         - retry_count: Host 已执行的重试次数（从 0 起，每次重试 +1）
 
@@ -216,25 +263,91 @@ class FilterSamaPlugin(MaiBotPlugin):
         max_retries 不会被读取；本插件只能通过每次回带 retry=True 逐次争取重试，
         因此以 kwargs.retry_count 与配置 [intercept].retry_count 比较来封顶。
 
-        - 命中且未达配置的重试次数 → 回带 retry=True + retry_reason 触发重新生成
-        - 命中但额度用尽 → 放行，由 send_service.after_build_message 兜底拦截
-        - 未命中 → 原样放行
+        任一级判定驳回：
+        - 未达配置重试额度 → 回带 retry=True + retry_reason 触发重新生成
+        - 额度用尽 → 放行，由 send_service.after_build_message 兜底拦截
         """
         if not self.config.plugin.enabled:
             return {"action": "continue"}
 
         response = kwargs.get("response")
         text = response if isinstance(response, str) else ""
-        matched = self._match_keyword(text) if text else None
-        if matched is None:
+        session_id = str(kwargs.get("session_id") or "")
+
+        # ── 第一级：正文关键字 / 正则 ──
+        reply_match = self._match_keyword(text) if text else None
+
+        # ── 第二级：思维链独立关键字匹配 ──
+        # 提取是匹配与送审的共同基础：[reasoning].enabled 只控制匹配环节，
+        # [llm_review].include_reasoning 只控制送审；任一启用即提取
+        reasoning = ""
+        reasoning_match = ""
+        reasoning_needed = self._reasoning_enabled() or (
+            self._review_enabled() and self._review_include_reasoning()
+        )
+        if reasoning_needed:
+            reasoning = self._extract_reasoning(kwargs.get("output_items"))
+        if reasoning and self._reasoning_enabled():
+            reasoning_match = self._match_reasoning_keyword(reasoning) or ""
+            if reasoning_match:
+                self._log(
+                    f"[Filter-sama] 思维链命中提示词「{reasoning_match}」"
+                    f"（动作={self._get_reasoning_on_hit()}） | "
+                    f"session_id={session_id or 'unknown'} | "
+                    f"思维链片段: {self._truncate(reasoning, 120)}"
+                )
+
+        # 字面驳回：正文命中，或思维链命中且动作设为触发重试；
+        # 思维链命中动作为 log_only 时只记录日志，不参与驳回判定
+        keyword_block = reply_match is not None or (
+            bool(reasoning_match) and self._get_reasoning_on_hit() == "retry"
+        )
+        # 驳回时的字面来源标签：优先正文命中词，其次思维链命中词
+        keyword_label = str(reply_match or reasoning_match)
+
+        # ── 第三级：LLM 审阅 ──
+        # 字面命中即定论（[llm_review].review_on_keyword_hit 默认关闭）；
+        # 总开关开启、存在送审材料且未处于熔断暂停期时才发起审阅调用
+        review_status = ""  # pass / block / fail，空串表示本轮未送审
+        llm_reason = ""
+        review_short_circuit = keyword_block and not self._review_on_keyword_hit()
+        if not review_short_circuit and self._review_enabled():
+            materials = self._collect_review_materials(
+                text, reasoning, kwargs.get("reply_tool_args")
+            )
+            if materials and not self._review_circuit_check():
+                review_status, llm_reason = await self._review_reply(materials)
+
+        # ── 合并判定 ──
+        block = False
+        source = ""
+        retry_reason = ""
+        if keyword_block:
+            if review_status == "pass" and self._get_conflict_priority() == "llm":
+                # 复核开启且冲突优先级为 llm：审阅通过结论推翻字面命中
+                self._log(
+                    f"[Filter-sama] 字面命中「{keyword_label}」被 LLM 审阅复核推翻"
+                    f"（conflict_priority=llm），放行 | "
+                    f"session_id={session_id or 'unknown'} | "
+                    f"回复: {self._truncate(text, 200)}"
+                )
+            else:
+                block = True
+                source = keyword_label
+                retry_reason = self._get_retry_reason()
+        elif review_status == "block":
+            block = True
+            source = "llm_review"
+            retry_reason = self._render_llm_retry_reason(llm_reason)
+
+        if not block:
             return {"action": "continue"}
 
-        session_id = str(kwargs.get("session_id") or "")
         retried = self._coerce_int(kwargs.get("retry_count"), default=0)
         max_retry = self._get_retry_count()
         if retried >= max_retry:
             self._log(
-                f"[Filter-sama] 回复命中提示词「{matched}」，重试额度已用完"
+                f"[Filter-sama] 回复未通过过滤（来源={source}），重试额度已用完"
                 f"（{retried}/{max_retry}），放行交由出站拦截兜底 | "
                 f"session_id={session_id or 'unknown'} | "
                 f"被拒回复: {self._truncate(text, 200)}"
@@ -242,7 +355,7 @@ class FilterSamaPlugin(MaiBotPlugin):
             return {"action": "continue"}
 
         self._log(
-            f"[Filter-sama] 回复命中提示词「{matched}」，请求重新生成"
+            f"[Filter-sama] 回复未通过过滤「{source}」，请求重新生成"
             f"（第 {retried + 1}/{max_retry} 次）| "
             f"session_id={session_id or 'unknown'} | "
             f"被拒回复: {self._truncate(text, 200)}"
@@ -252,8 +365,49 @@ class FilterSamaPlugin(MaiBotPlugin):
             "modified_kwargs": {
                 **kwargs,
                 "retry": True,
-                "retry_reason": self._get_retry_reason(),
+                "retry_reason": retry_reason,
+                "matched_regex": source,
+                "matched_regex_description": llm_reason or source,
             },
+        }
+
+    @HookHandler(
+        "maisaka.replyer.before_request",
+        name="filter_sama_retry_model",
+        description="[retry_model] 启用时，按重试序号把本次重试切换到模型序列中"
+        "指定起始序号的模型（仅回复任务按顺序策略配置多模型时启用）",
+        mode=HookMode.BLOCKING,
+        order=HookOrder.EARLY,
+        error_policy=ErrorPolicy.SKIP,
+    )
+    async def switch_model_on_retry(self, **kwargs: Any) -> dict[str, Any]:
+        """每次向 reply 模型发起请求前执行：按重试序号切换起始模型。
+
+        宿主按顺序策略（sequential）每次重试都会重新选回序列中靠前的模型，
+        多次重试大概率重复使用刚被驳回的模型。本处理器在 [retry_model] 启用
+        且当前处于第 k 次重试（k < 生效重试上限 N）时，把序列中配置序号的
+        模型写回 model_name，让重试换一个模型重新生成。
+
+        轮流（balance）或随机（random）策略下请勿启用本功能：插件读不到宿主
+        的调用策略，误启用时指定模型在任何策略下都是排他选择，换模型仍会
+        生效。其余情况一律不干预模型选择，行为与现状一致。
+        """
+        if not self.config.plugin.enabled:
+            return {"action": "continue"}
+
+        retry_count = self._coerce_int(kwargs.get("retry_count"), default=0)
+        model_name = self._retry_model_target(retry_count)
+        if not model_name:
+            return {"action": "continue"}
+
+        session_id = str(kwargs.get("session_id") or "")
+        self._log(
+            f"[Filter-sama] 第 {retry_count} 次重试切换模型为「{model_name}」 | "
+            f"session_id={session_id or 'unknown'}"
+        )
+        return {
+            "action": "continue",
+            "modified_kwargs": {**kwargs, "model_name": model_name},
         }
 
     # ── Command ────────────────────────────────────────────────────────
@@ -328,6 +482,87 @@ class FilterSamaPlugin(MaiBotPlugin):
             self.ctx.logger.error(f"[Filter-sama] 发送异常: {exc}")
             return False, f"发送异常: {exc}", 2
 
+    @Command(
+        name="review_test",
+        pattern=r"^/review_test\b",
+        description="直测重试层审阅链路：把参数当作回复跑完整判定并回报结果，不发送被测文本。"
+        "用法: /review_test <正文 或 JSON对象>",
+        permission="operator",
+    )
+    async def cmd_review_test(self, **kwargs: Any) -> tuple[bool, str, int]:
+        """不经真实聊天会话直测重试层审阅链路。
+
+        现有 /filter_test 只覆盖拦截层（send 链路），本命令补齐重试层直测：
+        构造模拟 after_response 载荷调用 retry_on_reply_response，完整执行
+        正文匹配、思维链匹配与 LLM 审阅三级判定，把结果发回会话。
+
+        参数两种形态：
+        - JSON 对象：键 response（回复正文）/ reasoning（思维链）/ reply_intent
+          / reply_style / chat_anlyze（planner 指示），按需任意组合；
+        - 非 JSON：整体视为回复正文。
+
+        被测文本本身不发送，只回报判定结果，因此不会污染会话记录。
+        操作员级别命令，返回 (success, response, intercept_message_level=2)。
+        """
+        stream_id = str(kwargs.get("stream_id", ""))
+        raw_text = str(kwargs.get("text", "")).strip()
+
+        if not self._command_enabled():
+            self.ctx.logger.warning(
+                "[Filter-sama] /review_test 命令未启用，请在配置中开启 [command] enabled"
+            )
+            return False, "命令未启用", 2
+
+        payload = self._parse_review_test_arg(raw_text)
+        if payload is None:
+            return False, "参数为空", 2
+
+        # 构造模拟 after_response 载荷：reasoning 包装为 raw_text 形态的
+        # ReasoningItem，planner 指示字段放入 reply_tool_args，与宿主真实载荷一致
+        sim_kwargs: dict[str, Any] = {
+            "response": payload.get("response", ""),
+            "output_items": [],
+            "reply_tool_args": {},
+            "session_id": "review_test",
+            "retry_count": 0,
+            "max_retries": 3,
+            "attempt": 1,
+            "task_name": "",
+            "requested_model_name": "",
+            "hook_name": "maisaka.replyer.after_response",
+        }
+        reasoning = payload.get("reasoning", "")
+        if reasoning:
+            sim_kwargs["output_items"] = [
+                {
+                    "item_type": "ReasoningItem",
+                    "representation": "raw_text",
+                    "text_parts": [reasoning],
+                    "summary_parts": [],
+                }
+            ]
+        intent = {
+            key: payload.get(key, "")
+            for key in ("reply_intent", "reply_style", "chat_anlyze")
+            if payload.get(key, "")
+        }
+        if intent:
+            sim_kwargs["reply_tool_args"] = dict(intent)
+
+        self.ctx.logger.info(
+            f"[Filter-sama] /review_test 直测审阅链路: "
+            f"response={self._truncate(payload.get('response', ''), 100)}"
+            + (f" | reasoning={self._truncate(reasoning, 100)}" if reasoning else "")
+        )
+        result = await self.retry_on_reply_response(**sim_kwargs)
+        report = self._format_review_test_report(result)
+        try:
+            await self.ctx.send.text(text=report, stream_id=stream_id)
+        except Exception as exc:
+            self.ctx.logger.error(f"[Filter-sama] /review_test 发送判定结果异常: {exc}")
+            return False, "发送异常", 2
+        return True, "review_test 完成", 2
+
     # ── 命令辅助 ───────────────────────────────────────────────────────
 
     def _command_enabled(self) -> bool:
@@ -343,6 +578,46 @@ class FilterSamaPlugin(MaiBotPlugin):
             return str(self.config.command.default_prompt or "").strip()
         except Exception:
             return ""
+
+    @staticmethod
+    def _parse_review_test_arg(raw_text: str) -> Optional[dict[str, str]]:
+        """解析 /review_test 参数：JSON 对象或纯文本正文。
+
+        - "{"response": ...}" 形态 → 解析为字典，值统一转字符串；
+        - 其他非空文本 → {"response": <整体文本>}；
+        - 无参数或 JSON 解析失败 → None（由调用方提示参数异常）。
+        """
+        m = re.match(r"^/review_test\b\s*(.*)$", raw_text, flags=re.DOTALL)
+        if not m:
+            return None
+        arg = m.group(1).strip()
+        if not arg:
+            return None
+        if arg.startswith("{"):
+            try:
+                data = json.loads(arg)
+            except json.JSONDecodeError:
+                data = None
+            if isinstance(data, dict):
+                return {
+                    str(key): str(value)
+                    for key, value in data.items()
+                    if value is not None and str(value).strip()
+                }
+        return {"response": arg}
+
+    def _format_review_test_report(self, result: dict[str, Any]) -> str:
+        """把 /review_test 的模拟判定结果格式化为发回会话的报告文本。"""
+        modified = result.get("modified_kwargs")
+        if not isinstance(modified, dict):
+            # 放行：包括全部环节通过、审阅未启用、审阅失效按放行处理
+            return "[review_test] 判定结果：放行"
+        source = str(modified.get("matched_regex") or "keyword")
+        reason = str(modified.get("retry_reason") or "")
+        return (
+            f"[review_test] 判定结果：驳回（来源={source}）\n"
+            f"驳回约束：{reason}"
+        )
 
     async def _generate_reply(self, prompt: str) -> str:
         """调用 reply 模型生成文字（防御性封装）。"""
@@ -429,6 +704,68 @@ class FilterSamaPlugin(MaiBotPlugin):
         except Exception:
             return False
 
+    # ── reasoning 独立匹配配置（[reasoning] 节，与 [intercept] 完全独立）──
+
+    def _reasoning_enabled(self) -> bool:
+        """读取思维链匹配开关（防御旧配置格式）。"""
+        try:
+            return bool(self.config.reasoning.enabled)
+        except Exception:
+            return False
+
+    def _get_reasoning_keywords(self) -> list[str]:
+        """读取思维链独立词表（防御旧配置格式）。"""
+        try:
+            keywords = self.config.reasoning.keywords
+        except Exception:
+            keywords = None
+        if not isinstance(keywords, list):
+            return []
+        return [str(k).strip() for k in keywords if k and str(k).strip()]
+
+    def _get_reasoning_match_mode(self) -> str:
+        try:
+            mode = self.config.reasoning.match_mode
+        except Exception:
+            mode = None
+        return mode if mode in ("contains", "exact", "regex") else "contains"
+
+    def _get_reasoning_case_sensitive(self) -> bool:
+        try:
+            return bool(self.config.reasoning.case_sensitive)
+        except Exception:
+            return False
+
+    def _get_reasoning_on_hit(self) -> str:
+        """读取思维链命中动作：retry=触发重试，log_only=仅记录日志。"""
+        try:
+            on_hit = self.config.reasoning.on_hit
+        except Exception:
+            on_hit = None
+        return on_hit if on_hit in ("retry", "log_only") else "log_only"
+
+    def _compile_reasoning_patterns(self) -> None:
+        """预编译 regex 模式的思维链提示词。"""
+        self._reasoning_patterns = []
+        if self._get_reasoning_match_mode() != "regex":
+            return
+        flags = 0 if self._get_reasoning_case_sensitive() else re.IGNORECASE
+        for kw in self._get_reasoning_keywords():
+            try:
+                self._reasoning_patterns.append((kw, re.compile(kw, flags=flags)))
+            except re.error as exc:
+                self.ctx.logger.warning(
+                    f"思维链提示词不是合法正则，已跳过: {kw} ({exc})"
+                )
+
+    def _get_reasoning_patterns(self) -> list[tuple[str, "re.Pattern[str]"]]:
+        """获取思维链 regex 编译缓存（配置热更新后自动重编译）。"""
+        if self._get_reasoning_match_mode() != "regex":
+            return []
+        if not self._reasoning_patterns:
+            self._compile_reasoning_patterns()
+        return self._reasoning_patterns
+
     def _compile_patterns(self) -> None:
         """预编译 regex 模式的提示词。"""
         self._compiled_patterns = []
@@ -449,33 +786,500 @@ class FilterSamaPlugin(MaiBotPlugin):
             self._compile_patterns()
         return self._compiled_patterns
 
-    def _match_keyword(self, text: str) -> Optional[str]:
-        """返回命中的提示词；未命中返回 None。"""
+    @staticmethod
+    def _match_keywords(
+        text: str,
+        mode: str,
+        case_sensitive: bool,
+        keywords: list[str],
+        patterns: list[tuple[str, "re.Pattern[str]"]],
+    ) -> Optional[str]:
+        """按指定模式与词表匹配文本，返回命中的提示词；未命中返回 None。"""
         if not text:
             return None
-        mode = self._get_match_mode()
-        case_sensitive = self._is_case_sensitive()
         normalized_text = text if case_sensitive else text.casefold()
 
         if mode == "exact":
-            for kw in self._get_keywords():
+            for kw in keywords:
                 normalized_kw = kw if case_sensitive else kw.casefold()
                 if normalized_text.strip() == normalized_kw.strip():
                     return kw
             return None
 
         if mode == "regex":
-            for kw, pattern in self._get_patterns():
+            for kw, pattern in patterns:
                 if pattern.search(text):
                     return kw
             return None
 
         # contains（默认）
-        for kw in self._get_keywords():
+        for kw in keywords:
             normalized_kw = kw if case_sensitive else kw.casefold()
             if normalized_kw in normalized_text:
                 return kw
         return None
+
+    def _match_keyword(self, text: str) -> Optional[str]:
+        """按 [intercept] 配置匹配回复正文；返回命中的提示词，未命中返回 None。"""
+        return self._match_keywords(
+            text,
+            self._get_match_mode(),
+            self._is_case_sensitive(),
+            self._get_keywords(),
+            self._get_patterns(),
+        )
+
+    def _match_reasoning_keyword(self, text: str) -> Optional[str]:
+        """按 [reasoning] 独立配置匹配思维链；返回命中的提示词，未命中返回 None。"""
+        return self._match_keywords(
+            text,
+            self._get_reasoning_match_mode(),
+            self._get_reasoning_case_sensitive(),
+            self._get_reasoning_keywords(),
+            self._get_reasoning_patterns(),
+        )
+
+    # ── reasoning 与 planner 指示提取 ───────────────────────────────────
+
+    def _extract_reasoning(self, output_items: Any) -> str:
+        """从 after_response 载荷的 output_items 提取思维链纯文本。
+
+        ReasoningItem 三种形态（宿主 serialize_context_item_snapshot 序列化）：
+        - raw_text：取 text_parts 按序拼接；
+        - summary：取 summary_parts 按序拼接；
+        - opaque：不可读占位，提取不到文本，返回空串，调用方按
+          「本轮无 reasoning」静默跳过相关环节。
+        多个 ReasoningItem 依序拼接；载荷缺失或非列表时返回空串。
+        """
+        if not isinstance(output_items, list):
+            return ""
+        parts: list[str] = []
+        for item in output_items:
+            if not isinstance(item, dict) or item.get("item_type") != "ReasoningItem":
+                continue
+            representation = str(item.get("representation") or "")
+            if representation == "raw_text":
+                pieces = item.get("text_parts")
+            elif representation == "summary":
+                pieces = item.get("summary_parts")
+            else:
+                continue
+            if isinstance(pieces, list):
+                parts.extend(str(p) for p in pieces if isinstance(p, str) and p)
+        return "\n".join(parts).strip()
+
+    def _extract_planner_intent(self, reply_tool_args: Any) -> dict[str, str]:
+        """提取 planner 给 replyer 的指示字段，缺失或空值的字段不进入返回值。
+
+        只取三个指示性字段：reply_intent（回复意图）、reply_style（回复风格）、
+        chat_anlyze（对话局面背景）；字段全部可选，读取容缺。
+        """
+        if not isinstance(reply_tool_args, dict):
+            return {}
+        intent: dict[str, str] = {}
+        for key in ("reply_intent", "reply_style", "chat_anlyze"):
+            value = reply_tool_args.get(key)
+            if isinstance(value, str) and value.strip():
+                intent[key] = value.strip()
+        return intent
+
+    def _format_planner_intent(self, intent: dict[str, str]) -> str:
+        """把 planner 指示格式化为审阅材料的 [planner_instruction] 段。"""
+        labels = {
+            "reply_intent": "回复意图",
+            "reply_style": "回复风格",
+            "chat_anlyze": "对话局面",
+        }
+        lines = [f"{labels[key]}：{intent[key]}" for key in labels if key in intent]
+        return "[planner_instruction]\n" + "\n".join(lines)
+
+    def _collect_review_materials(
+        self, text: str, reasoning: str, reply_tool_args: Any
+    ) -> str:
+        """按送审开关组装审阅材料的 user 消息正文。
+
+        三部分各有独立开关：[llm_review].include_reply / include_reasoning /
+        include_planner_intent。开关只决定审阅模型看到的材料范围，与关键字
+        拦截环节相互独立；全部关闭或启用部分全为空时返回空串（不发起调用）。
+        思维链截断只作用于送审文本，关键字匹配始终作用于完整思维链。
+        """
+        sections: list[str] = []
+        if self._review_include_reply() and text:
+            sections.append(f"[reply]\n{text}")
+        if self._review_include_reasoning() and reasoning:
+            clipped = reasoning
+            limit = self._get_max_reasoning_chars()
+            if limit > 0 and len(reasoning) > limit:
+                clipped = reasoning[:limit] + "…（已截断）"
+                self.ctx.logger.info(
+                    f"[Filter-sama] 思维链送审前截断: "
+                    f"原文 {len(reasoning)} 字符 → 截断至 {limit} 字符"
+                )
+            sections.append(f"[reasoning]\n{clipped}")
+        if self._review_include_intent():
+            intent = self._extract_planner_intent(reply_tool_args)
+            if intent:
+                sections.append(self._format_planner_intent(intent))
+        return "\n\n".join(sections)
+
+    # ── LLM 审阅 ──────────────────────────────────────────────────────
+
+    def _review_enabled(self) -> bool:
+        """读取 LLM 审阅总开关（防御旧配置格式）。"""
+        try:
+            return bool(self.config.llm_review.enabled)
+        except Exception:
+            return False
+
+    def _review_include_reply(self) -> bool:
+        try:
+            return bool(self.config.llm_review.include_reply)
+        except Exception:
+            return False
+
+    def _review_include_reasoning(self) -> bool:
+        try:
+            return bool(self.config.llm_review.include_reasoning)
+        except Exception:
+            return False
+
+    def _review_include_intent(self) -> bool:
+        try:
+            return bool(self.config.llm_review.include_planner_intent)
+        except Exception:
+            return False
+
+    def _get_review_model(self) -> str:
+        """读取审阅模型任务名，留空回退默认任务 fast_model。"""
+        try:
+            return str(self.config.llm_review.model or "").strip() or "fast_model"
+        except Exception:
+            return "fast_model"
+
+    def _get_review_temperature(self) -> float:
+        try:
+            return float(self.config.llm_review.temperature)
+        except Exception:
+            return 0.1
+
+    def _get_review_max_tokens(self) -> int:
+        try:
+            return int(self.config.llm_review.max_tokens)
+        except Exception:
+            return 128
+
+    def _get_review_prompt(self) -> str:
+        """读取审阅 system 指令模板。"""
+        try:
+            return str(self.config.llm_review.review_prompt or "").strip()
+        except Exception:
+            return ""
+
+    def _get_review_retry_reason_template(self) -> str:
+        """读取 LLM 驳回理由模板。"""
+        try:
+            return str(self.config.llm_review.retry_reason_template or "").strip()
+        except Exception:
+            return ""
+
+    def _render_llm_retry_reason(self, reason: str) -> str:
+        """按 [llm_review].retry_reason_template 渲染 LLM 驳回约束。
+
+        模板中的 {reason} 占位符替换为本轮驳回理由；模板留空时直接使用理由。
+        驳回理由经宿主重生成约束拼接通道进入下一轮提示词。
+        """
+        template = self._get_review_retry_reason_template()
+        if not template:
+            return reason
+        return template.replace("{reason}", reason)
+
+    def _get_max_reasoning_chars(self) -> int:
+        """读取思维链送审截断上限，0 = 不截断，负值按 0 处理。"""
+        try:
+            value = int(self.config.llm_review.max_reasoning_chars)
+        except Exception:
+            return 0
+        return value if value > 0 else 0
+
+    def _review_on_keyword_hit(self) -> bool:
+        """读取字面命中后是否仍送 LLM 复核。"""
+        try:
+            return bool(self.config.llm_review.review_on_keyword_hit)
+        except Exception:
+            return False
+
+    def _get_conflict_priority(self) -> str:
+        """读取复核开启后的冲突优先级：keyword / llm。"""
+        try:
+            priority = self.config.llm_review.conflict_priority
+        except Exception:
+            priority = None
+        return priority if priority in ("keyword", "llm") else "keyword"
+
+    def _get_review_failures_threshold(self) -> int:
+        """读取熔断阈值 N（连续失败次数），非法值回退默认 3。"""
+        try:
+            value = int(self.config.llm_review.circuit_breaker_failures)
+        except Exception:
+            return 3
+        return value if value >= 1 else 3
+
+    def _get_review_cooldown_base(self) -> int:
+        """读取熔断基础冷却秒数，非法值回退默认 60。"""
+        try:
+            value = int(self.config.llm_review.circuit_breaker_base_cooldown_s)
+        except Exception:
+            return 60
+        return value if value >= 1 else 60
+
+    def _review_cooldown_seconds(self) -> float:
+        """当前重开次数对应的熔断冷却：基础值按重开次数翻倍，上限 300 秒。"""
+        base = float(self._get_review_cooldown_base())
+        cooldown = base * (2 ** self._review_cooldown_level)
+        return min(cooldown, self._REVIEW_COOLDOWN_MAX_S)
+
+    def _review_circuit_check(self) -> bool:
+        """审阅调用前的熔断检查，返回 True 表示暂停期内直接放行。
+
+        冷却期满时置半开状态，放行本次调用作为恢复探测；探测成功关闭熔断，
+        失败则按重开次数翻倍冷却重新熔断。
+        """
+        now = time.monotonic()
+        if self._review_opened_until <= 0:
+            return False
+        if now < self._review_opened_until:
+            if now - self._review_skip_log_at >= self._REVIEW_SKIP_LOG_INTERVAL_S:
+                self._review_skip_log_at = now
+                self.ctx.logger.debug(
+                    "[Filter-sama] LLM 审阅处于熔断暂停期，本轮直接放行"
+                )
+            return True
+        self._review_half_open = True
+        self.ctx.logger.info("[Filter-sama] LLM 审阅熔断冷却结束，恢复探测中（half-open）")
+        return False
+
+    def _on_review_success(self) -> None:
+        """审阅调用成功（判定可解析，无论通过或驳回）：清零连续失败计数。"""
+        if self._review_half_open:
+            self.ctx.logger.info(
+                "[Filter-sama] LLM 审阅恢复探测通过，熔断关闭，恢复正常审阅"
+            )
+        self._review_failures = 0
+        self._review_half_open = False
+        self._review_opened_until = 0.0
+
+    def _on_review_failure(self, message: str) -> None:
+        """审阅调用失败：写日志、连续失败计数，达到阈值进入或重开熔断。"""
+        threshold = self._get_review_failures_threshold()
+        self._review_failures += 1
+        self.ctx.logger.error(
+            f"[Filter-sama] LLM 审阅调用失败"
+            f"（连续 {self._review_failures}/{threshold}）: {message}"
+        )
+        if self._review_half_open:
+            # 恢复探测失败：按重开次数翻倍冷却，重新进入熔断
+            self._review_cooldown_level += 1
+            cooldown = self._review_cooldown_seconds()
+            self._review_opened_until = time.monotonic() + cooldown
+            self._review_half_open = False
+            self.ctx.logger.warning(
+                f"[Filter-sama] LLM 审阅恢复探测失败，熔断重新开启：冷却 {cooldown:.0f} 秒"
+            )
+            return
+        if self._review_opened_until > 0:
+            return
+        if self._review_failures >= threshold:
+            cooldown = self._review_cooldown_seconds()
+            self._review_opened_until = time.monotonic() + cooldown
+            self.ctx.logger.warning(
+                f"[Filter-sama] LLM 审阅连续 {self._review_failures} 次失败，熔断开启："
+                f"冷却 {cooldown:.0f} 秒，期间审阅直接放行"
+            )
+
+    async def _review_reply(self, materials: str) -> tuple[str, str]:
+        """调用审阅模型判定，返回 (状态, 驳回理由)。
+
+        状态：pass=通过；block=驳回（理由非空）；fail=链路失效（超时、调用
+        异常、返回失败、解析失败），一律按放行处理（fail-open）并计入熔断。
+        审阅调用本身无独立超时参数，耗时受宿主任务级模型配置约束；
+        处理器整体超时由 HookHandler 声明的 timeout_ms=15000 兜底。
+        """
+        task_name = self._get_review_model()
+        messages = [
+            {"role": "system", "content": self._get_review_prompt()},
+            {"role": "user", "content": materials},
+        ]
+        started = time.perf_counter()
+        try:
+            result = await self.ctx.llm.generate(
+                prompt=messages,
+                model=task_name,
+                temperature=self._get_review_temperature(),
+                max_tokens=self._get_review_max_tokens(),
+            )
+        except Exception as exc:
+            self._on_review_failure(f"llm.generate 异常（模型任务={task_name}）: {exc}")
+            return "fail", ""
+
+        if not isinstance(result, dict) or result.get("success") is not True:
+            detail = result.get("error") or result.get("reasoning") or "未知错误" \
+                if isinstance(result, dict) else "返回类型异常"
+            self._on_review_failure(f"llm.generate 失败（模型任务={task_name}）: {detail}")
+            return "fail", ""
+
+        review_text = str(result.get("response") or "").strip()
+        if not review_text:
+            self._on_review_failure(f"审阅模型返回空内容（模型任务={task_name}）")
+            return "fail", ""
+
+        verdict, reason = self._parse_review_verdict(review_text)
+        elapsed = time.perf_counter() - started
+        if verdict == "block":
+            self._on_review_success()
+            self._log(
+                f"[Filter-sama] LLM 审阅驳回（模型任务={task_name}, "
+                f"耗时 {elapsed:.2f}s）: {reason}"
+            )
+            return "block", reason or "审阅模型未给出原因"
+        if verdict == "pass":
+            self._on_review_success()
+            self._log(
+                f"[Filter-sama] LLM 审阅通过（模型任务={task_name}, 耗时 {elapsed:.2f}s）"
+            )
+            return "pass", ""
+        self._on_review_failure(
+            f"无法解析审阅输出（模型任务={task_name}）: "
+            f"{self._truncate(review_text, 120)}"
+        )
+        return "fail", ""
+
+    @classmethod
+    def _parse_review_verdict(cls, review_text: str) -> tuple[str, str]:
+        """从审阅输出提取 (verdict, reason)：优先 JSON，失败则正则兜底。
+
+        两者都失败返回 ("", "")，调用方按链路失效（fail-open）处理。
+        """
+        try:
+            data = json.loads(review_text)
+        except json.JSONDecodeError:
+            m = cls._REVIEW_VERDICT_RE.search(review_text)
+            if m:
+                return m.group(1), ""
+            return "", ""
+        if not isinstance(data, dict):
+            return "", ""
+        verdict = str(data.get("verdict") or "").strip().lower()
+        reason = str(data.get("reason") or "").strip()
+        return verdict, reason
+
+    # ── 重试换模型（[retry_model]）────────────────────────────────────
+
+    def _retry_model_enabled(self) -> bool:
+        """读取重试换模型总开关（防御旧配置格式）。"""
+        try:
+            return bool(self.config.retry_model.enable)
+        except Exception:
+            return False
+
+    def _get_retry_model_sequence(self) -> list[str]:
+        """读取换模型用的模型名有序序列。"""
+        try:
+            sequence = self.config.retry_model.sequence
+        except Exception:
+            sequence = None
+        if not isinstance(sequence, list):
+            return []
+        return [str(m).strip() for m in sequence if m and str(m).strip()]
+
+    def _get_retry_model_mapping(self) -> dict[str, int]:
+        """读取「第 k 次重试 → 起始序号」映射（键统一按字符串比较）。"""
+        try:
+            mapping = self.config.retry_model.start_index_by_retry
+        except Exception:
+            mapping = None
+        if not isinstance(mapping, dict):
+            return {}
+        normalized: dict[str, int] = {}
+        for key, value in mapping.items():
+            try:
+                normalized[str(key)] = int(value)
+            except (TypeError, ValueError):
+                continue
+        return normalized
+
+    def _effective_retry_limit(self) -> int:
+        """生效的重试次数上限 N：[intercept].retry_count 与宿主硬上限的较小者。"""
+        return min(self._get_retry_count(), self._REPLYER_MAX_HOOK_RETRIES)
+
+    def _retry_model_target(self, retry_count: int) -> str:
+        """返回第 retry_count 次重试应指定的模型名；不生效时返回空串。
+
+        生效条件全部满足才返回模型名：总开关开启、映射非空、当前处于重试
+        （retry_count >= 1）、k < 生效重试上限 N、映射配置了该次重试的
+        起始序号且序号在序列边界内。
+        """
+        if not self._retry_model_enabled():
+            return ""
+        mapping = self._get_retry_model_mapping()
+        if not mapping or retry_count < 1:
+            return ""
+        if retry_count >= self._effective_retry_limit():
+            return ""
+        start_index = mapping.get(str(retry_count))
+        if start_index is None:
+            return ""
+        sequence = self._get_retry_model_sequence()
+        if not (1 <= start_index <= len(sequence)):
+            # 加载期校验会拦截越界值；此处防御热更新绕过校验的非法配置
+            self.ctx.logger.error(
+                f"[Filter-sama] [retry_model].start_index_by_retry 中第 {retry_count} "
+                f"次重试的起始序号 {start_index} 越界（序列共 {len(sequence)} 个模型），"
+                f"忽略本次换模型"
+            )
+            return ""
+        return sequence[start_index - 1]
+
+    def _validate_retry_model_config(self) -> None:
+        """校验 [retry_model] 配置边界，越界值在加载时抛错（fast-fail）。
+
+        - 总开关关闭或映射为空 → 插件不干预模型选择，直接通过；
+        - 映射非空时序列必须非空（否则无法把序号翻译为模型名）；
+        - 键必须为正整数重试序号且满足 1 <= k < 生效重试上限 N；
+        - 值必须满足 1 <= 起始序号 <= 序列总长。
+        """
+        if not self._retry_model_enabled():
+            return
+        mapping = self._get_retry_model_mapping()
+        if not mapping:
+            return
+        sequence = self._get_retry_model_sequence()
+        if not sequence:
+            raise ValueError(
+                "[Filter-sama] [retry_model].start_index_by_retry 非空，"
+                "但 sequence 为空，无法把起始序号翻译为模型名"
+            )
+        limit = self._effective_retry_limit()
+        for key, start_index in mapping.items():
+            try:
+                retry_no = int(str(key))
+            except (TypeError, ValueError):
+                raise ValueError(
+                    f"[Filter-sama] [retry_model].start_index_by_retry 的键 "
+                    f"{key!r} 不是合法重试序号"
+                ) from None
+            if retry_no < 1 or retry_no >= limit:
+                raise ValueError(
+                    f"[Filter-sama] [retry_model].start_index_by_retry 的键 {retry_no} 越界："
+                    f"需满足 1 <= k < 生效重试上限 N={limit}"
+                    f"（N 取 [intercept].retry_count 与宿主硬上限 "
+                    f"{self._REPLYER_MAX_HOOK_RETRIES} 的较小者）"
+                )
+            if not (1 <= start_index <= len(sequence)):
+                raise ValueError(
+                    f"[Filter-sama] [retry_model].start_index_by_retry 中第 {retry_no} "
+                    f"次重试的起始序号 {start_index} 越界："
+                    f"需满足 1 <= 序号 <= 序列总长 {len(sequence)}"
+                )
 
     # ── 文本提取 ───────────────────────────────────────────────────────
 

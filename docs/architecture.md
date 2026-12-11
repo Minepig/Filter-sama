@@ -4,29 +4,89 @@
 
 ## 模块结构
 
-- `plugin.py` — 插件入口：`FilterSamaPlugin`（声明 `config_model`）、两个 `HookHandler`（重试层 + 出站拦截层）、一个 `Command`（`/filter_test`）、三个生命周期方法、匹配 / 文本提取 / 日志辅助函数
-- `config.py` — 配置模型 `FilterSamaSettings`：`plugin`（总开关）/ `intercept`（过滤规则）/ `command`（直测命令）三节；`CONFIG_SCHEMA_VERSION` 随配置结构变更递增
+- `plugin.py` — 插件入口：`FilterSamaPlugin`（声明 `config_model`）、三个 `HookHandler`（重试层 `after_response` + 换模型 `before_request` + 出站拦截层）、两个 `Command`（`/filter_test` 与 `/review_test`）、三个生命周期方法、匹配 / 提取 / 审阅 / 熔断 / 校验 / 日志辅助函数
+- `config.py` — 配置模型 `FilterSamaSettings`：`plugin`（总开关）/ `intercept`（过滤规则）/ `reasoning`（思维链独立匹配）/ `llm_review`（LLM 审阅）/ `retry_model`（重试换模型）/ `command`（直测命令）六节；`CONFIG_SCHEMA_VERSION` 随配置结构变更递增
 - `_manifest.json` — manifest v2：能力声明 `send.text` / `llm.generate` / `llm.get_available_models`（HookHandler 无需声明能力）
 - `__init__.py` — 包标记（重导出 `FilterSamaPlugin` / `create_plugin`；MaiBot 实际直接加载 `plugin.py`）
-- `tests/` — pytest 离线测试：真实 SDK + 假 RPC 通道（`conftest.py` 隔离加载、`test_plugin.py` 覆盖配置默认值 / 三种匹配 / 组件过滤 / 出站拦截 / 重试封顶 / 命令输出）；跑法见 `tests/test_plugin.py` 头注释。⚠️ pytest 配置在 `tests/pytest.ini`——仓库根目录名含连字符（`Filter-sama`）不是合法包名，pytest 9 会把根目录当 Package 并在 setup 时导入其 `__init__.py` 导致相对导入炸掉；把 rootdir 锚在 `tests/` 可绕开。**不要把 pytest 配置挪回根 `pyproject.toml`**（根目录改名后可移回）
+- `tests/` — pytest 离线测试：真实 SDK + 假 RPC 通道（`conftest.py` 隔离加载、`test_plugin.py` 覆盖配置默认值 / 三种匹配 / 组件过滤 / 出站拦截 / 重试封顶 / reasoning 提取与独立匹配 / 审阅判定解析与熔断 / 复核冲突优先级 / 换模型与加载校验 / 两个命令输出）；跑法见 `tests/test_plugin.py` 头注释。⚠️ pytest 配置在 `tests/pytest.ini`——仓库根目录名含连字符（`Filter-sama`）不是合法包名，pytest 9 会把根目录当 Package 并在 setup 时导入其 `__init__.py` 导致相对导入炸掉；把 rootdir 锚在 `tests/` 可绕开。**不要把 pytest 配置挪回根 `pyproject.toml`**（根目录改名后可移回）
 - `docs/` / `CHANGELOG.md` / `AGENTS.md` — 开发文档、用户可感知变更记录、给 AI 的仓库指令
 
 ## 数据流
 
-### 拦截主链路（两层）
+### 拦截主链路（重试层三级判定 + 出站拦截）
 
 ```
 AI 生成回复（BaseMaisakaReplyGenerator.generate_reply_with_context）
-   ↓  maisaka.replyer.after_response —— retry_on_reply_response（仅聊天回复链）
-   命中且 kwargs.retry_count < [intercept].retry_count
-        → {"action": "continue", "modified_kwargs": {**kwargs, "retry": True, "retry_reason": ...}}
+   ↓  maisaka.replyer.after_response —— retry_on_reply_response（仅聊天回复链，timeout_ms=15000）
+   第一级：正文关键字 / 正则（[intercept] 词表）
+   第二级：思维链独立关键字匹配（[reasoning] 词表；提取无条件执行，匹配受 [reasoning].enabled 门控；
+            命中动作 retry 视同字面驳回、log_only 仅写日志）
+   第三级：LLM 审阅（[llm_review]，材料为启用送审开关的部分；字面命中默认不送审，
+            review_on_keyword_hit=true 时复核、冲突按 conflict_priority 处理）
+   任一环节驳回且 kwargs.retry_count < [intercept].retry_count
+        → {"action": "continue", "modified_kwargs": {**kwargs, "retry": True,
+              "retry_reason": ..., "matched_regex": ..., "matched_regex_description": ...}}
         → Host 重新生成（被拒回复不发送、不进聊天历史，retry_reason 拼进下一轮【重生成约束】）
-   命中但额度用尽 / 未命中 ↓
+   字面驳回用 [intercept].retry_reason 文案；LLM 驳回用 [llm_review].retry_reason_template
+   渲染审阅理由（{reason} 占位符）。matched_regex / matched_regex_description 会被宿主收进
+   retry_events，WebUI 监控 metrics replyer_retry_events 可观测审阅驳回及其原因
+   全部通过 / 额度用尽 ↓
 SendService 构建出站消息
    ↓  send_service.after_build_message —— intercept_outbound_message（全部出站消息）
    命中 → {"action": "abort"} → Host return None：跳过 Platform IO 发送、不写库
    未命中 → {"action": "continue"} → 正常发送
+   （出站拦截层不引入 LLM 审阅，维持字面拦截）
 ```
+
+### LLM 审阅链路（[llm_review]）
+
+```
+retry_on_reply_response（字面未命中，或复核开启）
+   → _collect_review_materials：按 include_reply / include_reasoning / include_planner_intent
+     组装材料（[reply] / [reasoning] / [planner_instruction] 分节；reasoning 先过
+     max_reasoning_chars 截断，截断写日志；planner 指示取 reply_intent / reply_style /
+     chat_anlyze 三字段，缺失容缺）
+   → _review_circuit_check：熔断暂停期内直接放行（跳过日志限频 30 秒）；
+     冷却期满置 half-open，本次调用作为恢复探测
+   → ctx.llm.generate（消息列表传 system 指令 + user 材料；model 填任务名，默认
+     fast_model，宿主 EMPTY_TASK_FALLBACKS 回退 utils）
+   → _parse_review_verdict：优先 JSON，失败用预编译正则兜底提取 verdict
+   → pass / block（成功，清零熔断计数）/ fail（调用异常、success=false、空输出、
+     解析失败——一律 fail-open 放行并计入连续失败）
+   → 连续失败达 circuit_breaker_failures（默认 3）→ 熔断开启，冷却 60 秒起、
+     按重开次数翻倍、上限 300 秒；恢复探测失败则翻倍重开
+```
+
+### 重试换模型链路（[retry_model]，R11）
+
+```
+Host 生成循环每轮 → maisaka.replyer.before_request —— switch_model_on_retry
+   当前处于第 k 次重试（kwargs.retry_count = k >= 1）
+   且 [retry_model].enable 开启、映射含键 k、且 k < N（N = min([intercept].retry_count,
+   宿主硬上限 REPLYER_MAX_HOOK_RETRIES=3)）
+        → {"action": "continue", "modified_kwargs": {**kwargs, "model_name": <序列中起始序号的模型>}}
+        → Host 读回 model_name，本次尝试排他使用该模型（utils_model.py 指定模型时
+          available_models 只含该模型、max_attempts=1，API 级失败不回退其他模型）
+   其余情形一律不干预，行为与现状一致
+```
+
+加载期校验 `_validate_retry_model_config`（on_load / on_config_update 调用）：映射非空时
+序列必须非空；键须为满足 1 <= k < N 的正整数；值须满足 1 <= 序号 <= 序列总长；
+越界在加载时抛 ValueError（fast-fail）。
+
+### /review_test 链路（R9 直测）
+
+```
+命令消息 → _parse_review_test_arg（JSON 对象 → response / reasoning / reply_intent /
+  reply_style / chat_anlyze 字段；非 JSON → 整体作 response）
+→ 构造模拟 after_response 载荷（reasoning 包装为 raw_text 形态 ReasoningItem、
+  指示字段放入 reply_tool_args，与宿主真实载荷结构一致）
+→ 调 retry_on_reply_response 完整跑三级判定
+→ _format_review_test_report 把判定结果发回会话；被测文本本身不发送
+```
+
+`/filter_test` 直测的是拦截层（send 链路），`/review_test` 直测的是重试层（审阅链路），
+两条命令互补覆盖全部过滤环节。
 
 ### /filter_test 链路
 
@@ -39,11 +99,16 @@ WebUI 保存配置 → `on_config_update(scope="self")` → `_compile_patterns()
 ## 设计取舍
 
 - **为什么两层而不是只改一层**：`maisaka.replyer.after_response` 只覆盖聊天回复链，且该 Hook 不允许 abort（重试额度用尽后 Host 会放行最后一版回复）；`send_service.after_build_message` 允许 abort 且覆盖所有出站消息。前者做「挽救」，后者做「兜底」，缺一不可。
-- **重试次数的控制方式**：Host 的重试计数是 `generate_reply_with_context` 循环内的局部变量（上限 `REPLYER_MAX_HOOK_RETRIES = 3`，硬编码），插件写回 `retry_count` / `max_retries` / `attempt` **不会被读取**（Host 1.3.15 源码核实）。插件唯一可控手段是按 kwargs 传入的 `retry_count`（已重试次数）与配置比较，逐次决定是否回带 `retry=True`。
+- **重试次数的控制方式**：Host 的重试计数是 `generate_reply_with_context` 循环内的局部变量（上限 `REPLYER_MAX_HOOK_RETRIES = 3`，硬编码），插件写回 `retry_count` / `max_retries` / `attempt` **不会被读取**（Host 1.3.15 源码核实）。插件唯一可控手段是按 kwargs 传入的 `retry_count`（已重试次数）与配置比较，逐次决定是否回带 `retry=True`。三级判定（正文 / reasoning / LLM）的驳回共用这一额度与封顶逻辑。
+- **reasoning 提取与两个开关的关系**：`_extract_reasoning` 是 reasoning 匹配（`[reasoning].enabled`）与 LLM 送审（`[llm_review].include_reasoning`）的共同基础，任一启用即提取，提取本身不受任何开关门控；`[reasoning].enabled` 只控制关键字匹配环节。`ReasoningItem` 三形态：raw_text 取 `text_parts`、summary 取 `summary_parts`、opaque 提取不到文本按「本轮无 reasoning」静默跳过（宿主 `serialize_context_item_snapshot` 序列化格式）。
+- **LLM 审阅 fail-open + 插件侧熔断**：审阅链路的一切失败形态（调用异常、`success=false`、空输出、解析失败）统一放行——审阅失效时机器人必须保持可用，出站拦截层的字面兜底仍在。宿主对 Hook 处理器失败另有进程级熔断（3 次失败跳过整个处理器），但插件在**审阅调用粒度**自实现了一套：只计审阅失败、判定可解析即清零，冷却按重开次数翻倍、上限 300 秒、half-open 探测恢复——避免一次解析抖动就把整个过滤处理器熔断掉。两套熔断互相独立、参数默认对齐。
+- **复核与冲突优先级的语义**：`conflict_priority` 只作用于「字面命中 + 复核开启 + 审阅通过」的组合；keyword（默认）维持字面驳回，llm 用审阅通过推翻字面命中。字面未命中时的审阅驳回不受优先级影响（那是审阅的主场景）。审阅 fail（链路失效）不构成冲突，字面命中仍按字面处理。
+- **审阅模型任务名默认 fast_model**：宿主 `EMPTY_TASK_FALLBACKS` 让未分配模型的 `fast_model` 任务自动回退 `utils`（`utils_model.py:83-86`）；任务条目不存在时宿主调用直接报错，插件按 fail-open 放行并计入熔断计数。
+- **重试换模型读不到宿主策略**：插件能力面拿不到回复任务的 model_list 与 selection_strategy，`[retry_model].sequence` 由使用者按宿主配置抄写、起始序号对插件内序列校验（加载期报错）；「轮流 / 随机静默忽略」退化为配置说明约束——指定模型在任何策略下都是排他选择，误启用时换模型仍会生效。附带行为：指定模型时该次尝试 `max_attempts=1`，API 级失败不回退其他模型（验收须覆盖）。
 - **`retry_reason` 留空语义**：Host 在 `retry_reason` 为空时重新生成但不追加约束句（纯重新采样）。默认值用中性文案而非「回复包含违禁内容」——因为拦截词覆盖不同质的失败模式（拒答话术的根因常在输入、思维链泄漏是格式问题），预设具体原因会误导模型。
 - **`error_policy=ErrorPolicy.SKIP`**：两个 Hook 出错只跳过本次检查，绝不阻断 MaiBot 主流程。
 - **文本提取按组件类型过滤**：出站拦截的 `_extract_text_from_components` 只取 `type == "text"` 组件，防止把 image / emoji 的 URL 当正文导致误拦。
-- **兼容区间策略**：`host_application` 锁 `1.2.0 ~ 1.3.99`（同主次版本的更高补丁 Host 只 warning 不拒载；MaiBot 出新小线后实测再抬界），`sdk` 锁 `2.6.0 ~ 2.99.99`。不写 `999.999.999`。
+- **兼容区间策略**：`host_application` 锁 `1.4.0 ~ 1.4.99`（1.4.x 补丁线全覆盖；MaiBot 出新小线后实测再抬界），`sdk` 锁 `2.6.0 ~ 2.99.99`。不写 `999.999.999`。
 
 ## 能力与权限
 
@@ -57,6 +122,9 @@ WebUI 保存配置 → `on_config_update(scope="self")` → `_compile_patterns()
 - Hook 的 `modified_kwargs` 是**整体替换**不是逐键合并：回带时必须 `{**kwargs, ...}`，把 `hook_name` 等全键带回去。
 - Host 在 `after_response` 之外还有两个内部强制重试分支（复古句号问话重生成、纯思考无正文重生成），与本插件的重试**共享同一个 `retry_count` 计数器**——极端情况下插件实际能争取到的重试次数会少于配置值。
 - 命令返回的三元组第三项是 `intercept_message_level`（非 0 即拦截消息），不是「优先级」；`result[0]` 被 Host 忽略，Command 的回复必须自己 `ctx.send.text` 发。
-- `llm.generate` 的 `system_prompt` 参数会被 Host 忽略（SDK 签名没有它）；本插件不需要 system prompt，未踩此坑，但改造时注意。
+- `llm.generate` 的 `system_prompt` 参数会被 Host 忽略（SDK 签名没有它）；审阅指令的 system 角色经**消息列表**传入（`prompt=[{role: system}, {role: user}]`），这是唯一通道。
+- 审阅处理器声明了 `timeout_ms=15000`：Hook 规格默认预算 6 秒，串行 blocking 处理器的审阅延迟全额叠加进每条回复；15 秒只是兜底硬上限，审阅目标耗时仍按 ≤4 秒设计（快模型 + 小输出）。
+- 能力层不透传 `response_format`：审阅判定 JSON 靠 prompt 约定 + 插件侧两级解析（`json.loads` → 预编译正则兜底），两级都失败按 fail-open 放行并计入熔断。
+- `before_request` 载荷的 `model_name` 初始恒为空串，回写值即本次尝试的指定模型（宿主 `maisaka_generator_base.py` 读回）；写回必须 `{**kwargs, ...}` 整体带回。
 - `config.toml` 是运行时产物不入库；删除或新增配置字段时递增 `CONFIG_SCHEMA_VERSION`，旧部署缺新字段由 pydantic 默认值补齐。
 - 官方文档与 SDK README 中「能力代理 17/18 种」等口径均落后于源码（实际 19 种），行为疑问一律以 SDK / 主程序源码为准。

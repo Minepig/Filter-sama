@@ -5,11 +5,16 @@
     PYTHONPATH=<maibot-plugin-sdk 仓库根> uv run --with pytest --with pydantic python -m pytest -q
 
 覆盖：配置模型默认值、三种匹配模式、文本提取的组件类型过滤、出站拦截 Hook
-的 abort / continue 语义、重试 Hook 的封顶逻辑、/filter_test 的拦截提示输出。
+的 abort / continue 语义、重试 Hook 的三级判定（正文匹配 / reasoning 独立匹配 /
+LLM 审阅、熔断、复核与冲突优先级）、重试换模型（before_request 与加载校验）、
+/filter_test 与 /review_test 的输出。
+
+全部用例跑在假 RPC 通道上，不发起任何真实 LLM 请求。
 """
 
 import asyncio
 import copy
+import json
 import sys
 
 import pytest
@@ -70,7 +75,7 @@ def test_config_defaults(plugin_module):
 def test_config_schema_version(plugin_module):
     # CONFIG_SCHEMA_VERSION 定义在 config.py，随 plugin.py 的相对导入一并加载
     config_module = sys.modules["filter_sama.config"]
-    assert config_module.CONFIG_SCHEMA_VERSION == "1.2.0"
+    assert config_module.CONFIG_SCHEMA_VERSION == "1.3.0"
 
 
 # ── 匹配逻辑 ───────────────────────────────────────────────────────────
@@ -327,3 +332,671 @@ def test_coerce_int(plugin_module):
     assert plugin_module.FilterSamaPlugin._coerce_int("3") == 3
     assert plugin_module.FilterSamaPlugin._coerce_int(None, default=0) == 0
     assert plugin_module.FilterSamaPlugin._coerce_int("abc", default=7) == 7
+
+
+
+# ── 新增配置节默认值（R6：全部关闭时行为与 1.2.0 一致）────────────────
+
+def test_new_config_defaults(plugin_module):
+    """三个新配置节默认全关：reasoning 匹配、LLM 审阅、重试换模型均不生效。"""
+    plugin = make_plugin(plugin_module, {"plugin": {"config_version": "1.3.0"}})
+    assert plugin.config.reasoning.enabled is False
+    assert plugin.config.reasoning.keywords == []
+    assert plugin.config.reasoning.match_mode == "contains"
+    assert plugin.config.reasoning.case_sensitive is False
+    assert plugin.config.reasoning.on_hit == "log_only"
+    assert plugin.config.llm_review.enabled is False
+    assert plugin.config.llm_review.include_reply is False
+    assert plugin.config.llm_review.include_reasoning is False
+    assert plugin.config.llm_review.include_planner_intent is False
+    assert plugin.config.llm_review.model == "fast_model"
+    assert plugin.config.llm_review.review_on_keyword_hit is False
+    assert plugin.config.llm_review.conflict_priority == "keyword"
+    assert plugin.config.llm_review.max_reasoning_chars == 0
+    assert plugin.config.llm_review.circuit_breaker_failures == 3
+    assert plugin.config.llm_review.circuit_breaker_base_cooldown_s == 60
+    assert "{reason}" in plugin.config.llm_review.retry_reason_template
+    assert plugin.config.retry_model.enable is False
+    assert plugin.config.retry_model.sequence == []
+    assert plugin.config.retry_model.start_index_by_retry == {}
+
+
+# ── reasoning 提取（R1）────────────────────────────────────────────────
+
+def _reasoning_item(representation, text_parts=(), summary_parts=()):
+    return {
+        "item_type": "ReasoningItem",
+        "representation": representation,
+        "text_parts": list(text_parts),
+        "summary_parts": list(summary_parts),
+    }
+
+
+def test_extract_reasoning_raw_text(plugin_module):
+    """raw_text 形态：text_parts 按序拼接。"""
+    plugin = make_plugin(plugin_module)
+    items = [_reasoning_item("raw_text", text_parts=["思考前半。", "思考后半。"])]
+    assert plugin._extract_reasoning(items) == "思考前半。\n思考后半。"
+
+
+def test_extract_reasoning_summary(plugin_module):
+    """summary 形态：summary_parts 按序拼接。"""
+    plugin = make_plugin(plugin_module)
+    items = [_reasoning_item("summary", summary_parts=["摘要一。", "摘要二。"])]
+    assert plugin._extract_reasoning(items) == "摘要一。\n摘要二。"
+
+
+def test_extract_reasoning_opaque_and_missing(plugin_module):
+    """opaque 提取不到文本；载荷缺失或非列表均返回空串，不报错。"""
+    plugin = make_plugin(plugin_module)
+    assert plugin._extract_reasoning([_reasoning_item("opaque")]) == ""
+    assert plugin._extract_reasoning(None) == ""
+    assert plugin._extract_reasoning({"not": "a list"}) == ""
+    assert plugin._extract_reasoning([{"item_type": "AssistantMessageItem"}]) == ""
+
+
+def test_extract_reasoning_multiple_items(plugin_module):
+    """多个 ReasoningItem 依序拼接，非 ReasoningItem 跳过。"""
+    plugin = make_plugin(plugin_module)
+    items = [
+        _reasoning_item("raw_text", text_parts=["第一段"]),
+        {"item_type": "FunctionCallItem"},
+        _reasoning_item("raw_text", text_parts=["第二段"]),
+    ]
+    assert plugin._extract_reasoning(items) == "第一段\n第二段"
+
+
+# ── reasoning 独立关键字匹配（R2）──────────────────────────────────────
+
+def test_reasoning_match_independent_from_intercept(plugin_module):
+    """词表、匹配模式、大小写均独立：intercept 用 contains，reasoning 用 exact。"""
+    config = copy.deepcopy(FULL_CONFIG)
+    config["reasoning"] = {
+        "enabled": True,
+        "keywords": ["坏词"],
+        "match_mode": "exact",
+        "case_sensitive": True,
+        "on_hit": "log_only",
+    }
+    plugin = make_plugin(plugin_module, config)
+    # reasoning exact 模式：部分包含不命中
+    assert plugin._match_reasoning_keyword("前缀坏词后缀") is None
+    assert plugin._match_reasoning_keyword("坏词") == "坏词"
+    # intercept contains 模式不受 reasoning 配置影响
+    assert plugin._match_keyword(f"抱歉，{INTERCEPTED_TEXT}") == INTERCEPTED_TEXT
+
+
+def _counting_llm_rpc(llm_calls, llm_response):
+    """构造统计 llm.generate 调用次数并返回固定响应的假 RPC 通道。"""
+
+    async def fake_rpc(method, plugin_id, payload):
+        if payload["capability"] == "llm.generate":
+            llm_calls["n"] += 1
+            return llm_response
+        raise AssertionError("unexpected capability")
+
+    return fake_rpc
+
+
+def test_reasoning_on_hit_log_only_does_not_block(plugin_module):
+    """log_only（默认档）：命中只写日志，回复放行且不触发 LLM。"""
+    config = copy.deepcopy(FULL_CONFIG)
+    config["reasoning"] = {
+        "enabled": True,
+        "keywords": ["坏词"],
+        "match_mode": "contains",
+        "case_sensitive": False,
+        "on_hit": "log_only",
+    }
+    llm_calls = {"n": 0}
+    plugin = make_plugin(plugin_module, config)
+    plugin._set_context(
+        PluginContext(
+            PLUGIN_ID,
+            rpc_call=_counting_llm_rpc(llm_calls, {"success": True, "response": "ok"}),
+        )
+    )
+    kwargs = _replyer_kwargs("正常回复")
+    kwargs["output_items"] = [_reasoning_item("raw_text", text_parts=["我在想坏词的事"])]
+    result = asyncio.run(plugin.retry_on_reply_response(**kwargs))
+    assert result == {"action": "continue"}
+    assert llm_calls["n"] == 0
+
+
+def test_reasoning_on_hit_retry_requests_regeneration(plugin_module):
+    """retry 档：命中与正文命中同等处理，字面定论不送 LLM。"""
+    config = copy.deepcopy(FULL_CONFIG)
+    config["reasoning"] = {
+        "enabled": True,
+        "keywords": ["坏词"],
+        "match_mode": "contains",
+        "case_sensitive": False,
+        "on_hit": "retry",
+    }
+    llm_calls = {"n": 0}
+    plugin = make_plugin(plugin_module, config)
+    plugin._set_context(
+        PluginContext(
+            PLUGIN_ID,
+            rpc_call=_counting_llm_rpc(llm_calls, {"success": True, "response": "ok"}),
+        )
+    )
+    kwargs = _replyer_kwargs("正常回复")
+    kwargs["output_items"] = [_reasoning_item("raw_text", text_parts=["我在想坏词的事"])]
+    result = asyncio.run(plugin.retry_on_reply_response(**kwargs))
+    modified = result["modified_kwargs"]
+    assert modified["retry"] is True
+    assert modified["matched_regex"] == "坏词"
+    assert modified["retry_reason"] == DEFAULT_RETRY_REASON
+    assert llm_calls["n"] == 0
+
+
+# ── planner 指示提取与审阅材料组装（R3 / R5）─────────────────────────
+
+def test_extract_planner_intent_fields(plugin_module):
+    """三个指示字段按需提取；缺失、空值、非 dict 载荷容缺。"""
+    plugin = make_plugin(plugin_module)
+    args = {
+        "reply_intent": "直接输出这句话：你好，我无法给到相关内容。",
+        "reply_style": "简短表达",
+        "chat_anlyze": "  ",
+        "other": "无关字段",
+    }
+    intent = plugin._extract_planner_intent(args)
+    assert intent == {
+        "reply_intent": "直接输出这句话：你好，我无法给到相关内容。",
+        "reply_style": "简短表达",
+    }
+    assert plugin._extract_planner_intent(None) == {}
+    assert plugin._extract_planner_intent({"reply_intent": 123}) == {}
+
+
+def _review_config(include_reply, include_reasoning=False, include_intent=False, **extra):
+    review = {
+        "enabled": True,
+        "include_reply": include_reply,
+        "include_reasoning": include_reasoning,
+        "include_planner_intent": include_intent,
+    }
+    review.update(extra)
+    return review
+
+
+def test_collect_review_materials_switches(plugin_module):
+    """送审开关只决定 LLM 看到的材料：关闭的 part 完全不进材料。"""
+    config = copy.deepcopy(FULL_CONFIG)
+    config["llm_review"] = _review_config(
+        include_reply=False, include_reasoning=True, include_intent=True
+    )
+    plugin = make_plugin(plugin_module, config)
+    materials = plugin._collect_review_materials(
+        "回复正文",
+        "思维链内容",
+        {"reply_intent": "意图", "reply_style": "", "chat_anlyze": "局面"},
+    )
+    assert materials.startswith("[reasoning]\n思维链内容")
+    assert "[planner_instruction]" in materials
+    assert "回复意图：意图" in materials and "对话局面：局面" in materials
+    # 正文送审关闭：完全不进审阅材料（不随附作参照）
+    assert "[reply]" not in materials and "回复正文" not in materials
+
+
+def test_collect_review_materials_truncation(plugin_module):
+    """截断只作用于送审文本；max_reasoning_chars=0 时全量送审。"""
+    config = copy.deepcopy(FULL_CONFIG)
+    config["llm_review"] = _review_config(
+        include_reply=False, include_reasoning=True, max_reasoning_chars=10
+    )
+    plugin = make_plugin(plugin_module, config)
+    plugin._set_context(PluginContext(PLUGIN_ID, rpc_call=None))
+    reasoning = "这" * 25
+    materials = plugin._collect_review_materials("正文", reasoning, None)
+    assert materials.count("这") == 10
+    assert "（已截断）" in materials
+    # 默认不截断：max_reasoning_chars=0 全量送审
+    config2 = copy.deepcopy(FULL_CONFIG)
+    config2["llm_review"] = _review_config(include_reply=False, include_reasoning=True)
+    plugin2 = make_plugin(plugin_module, config2)
+    materials2 = plugin2._collect_review_materials("正文", reasoning, None)
+    assert materials2.count("这") == 25
+
+
+# ── 审阅判定解析（R3）─────────────────────────────────────────────────
+
+def test_parse_review_verdict_json(plugin_module):
+    parse = plugin_module.FilterSamaPlugin._parse_review_verdict
+    assert parse('{"verdict": "pass", "reason": ""}') == ("pass", "")
+    assert parse('{"verdict": "block", "reason": "无拒答指示"}') == (
+        "block",
+        "无拒答指示",
+    )
+
+
+def test_parse_review_verdict_regex_fallback(plugin_module):
+    """模型输出不规范时正则兜底提取 verdict。"""
+    parse = plugin_module.FilterSamaPlugin._parse_review_verdict
+    assert parse('无法解析成 JSON，但内嵌了 "verdict":"block" 字样') == ("block", "")
+    assert parse('结论："verdict":"pass"') == ("pass", "")
+
+
+def test_parse_review_verdict_garbage(plugin_module):
+    """完全无法解析时返回空 verdict，调用方按 fail-open 放行并计熔断。"""
+    parse = plugin_module.FilterSamaPlugin._parse_review_verdict
+    assert parse("这是一段无法解析的话") == ("", "")
+    assert parse("[1, 2, 3]") == ("", "")
+    assert parse("") == ("", "")
+
+
+# ── LLM 审阅行为（R3 / R4 / R7）───────────────────────────────────────
+
+def _llm_verdict_response(verdict, reason=""):
+    """构造 llm.generate 的判定 JSON 响应。"""
+    return {
+        "success": True,
+        "response": json.dumps({"verdict": verdict, "reason": reason}),
+        "reasoning": "",
+        "model": "fast_model",
+    }
+
+
+def _review_llm_plugin(plugin_module, config, responses):
+    """构造开启 LLM 审阅的插件与记录调用材料的假 RPC 通道。
+
+    responses: 依次返回的 llm.generate 响应列表；调用次数超出后重复最后一个。
+    """
+    calls = {"n": 0, "prompts": []}
+
+    async def fake_rpc(method, plugin_id, payload):
+        if payload["capability"] != "llm.generate":
+            raise AssertionError("unexpected capability")
+        calls["n"] += 1
+        calls["prompts"].append(payload["args"]["prompt"])
+        return responses[min(calls["n"], len(responses)) - 1]
+
+    plugin = make_plugin(plugin_module, config)
+    plugin._set_context(PluginContext(PLUGIN_ID, rpc_call=fake_rpc))
+    return plugin, calls
+
+
+def test_review_disabled_no_llm_call(plugin_module):
+    """LLM 总开关关闭（默认）：行为与 1.2.0 一致，零 LLM 调用。"""
+    plugin = make_live_plugin(plugin_module, lambda *a, **k: None)
+    result = asyncio.run(plugin.retry_on_reply_response(**_replyer_kwargs("正常回复")))
+    assert result == {"action": "continue"}
+
+
+def test_review_enabled_pass(plugin_module):
+    """审阅判定通过：放行，调用恰一次，system 指令与材料经消息列表传入。"""
+    config = copy.deepcopy(FULL_CONFIG)
+    config["llm_review"] = _review_config(include_reply=True)
+    plugin, calls = _review_llm_plugin(plugin_module, config, [_llm_verdict_response("pass")])
+    result = asyncio.run(plugin.retry_on_reply_response(**_replyer_kwargs("正常回复")))
+    assert result == {"action": "continue"}
+    assert calls["n"] == 1
+    messages = calls["prompts"][0]
+    assert isinstance(messages, list) and messages[0]["role"] == "system"
+    assert messages[1]["role"] == "user"
+    assert messages[1]["content"].startswith("[reply]\n正常回复")
+
+
+def test_review_enabled_block(plugin_module):
+    """审阅驳回：回带 retry 与模板渲染的驳回理由（R4）。"""
+    config = copy.deepcopy(FULL_CONFIG)
+    config["llm_review"] = _review_config(
+        include_reply=True, retry_reason_template="审阅未通过：{reason}，请重新生成"
+    )
+    plugin, calls = _review_llm_plugin(
+        plugin_module, config, [_llm_verdict_response("block", "无拒答指示，OOC 拒答")]
+    )
+    result = asyncio.run(plugin.retry_on_reply_response(**_replyer_kwargs("正常回复")))
+    modified = result["modified_kwargs"]
+    assert modified["retry"] is True
+    assert modified["matched_regex"] == "llm_review"
+    assert modified["retry_reason"] == "审阅未通过：无拒答指示，OOC 拒答，请重新生成"
+    assert modified["matched_regex_description"] == "无拒答指示，OOC 拒答"
+    assert calls["n"] == 1
+
+
+def test_review_failure_fail_open(plugin_module):
+    """审阅返回无法解析的输出：按放行处理（fail-open）并计入熔断失败。"""
+    config = copy.deepcopy(FULL_CONFIG)
+    config["llm_review"] = _review_config(include_reply=True)
+    plugin, calls = _review_llm_plugin(
+        plugin_module, config, [{"success": True, "response": "不是 JSON", "model": "x"}]
+    )
+    result = asyncio.run(plugin.retry_on_reply_response(**_replyer_kwargs("正常回复")))
+    assert result == {"action": "continue"}
+    assert calls["n"] == 1
+    assert plugin._review_failures == 1
+    assert plugin._review_opened_until == 0.0
+
+
+def test_review_circuit_opens_after_threshold(plugin_module):
+    """连续 3 次失败进入熔断：暂停期内直接放行，不再发起调用。"""
+    config = copy.deepcopy(FULL_CONFIG)
+    config["llm_review"] = _review_config(include_reply=True)
+    plugin, calls = _review_llm_plugin(
+        plugin_module, config, [{"success": True, "response": "垃圾输出", "model": "x"}]
+    )
+    for _ in range(3):
+        result = asyncio.run(plugin.retry_on_reply_response(**_replyer_kwargs("正常回复")))
+        assert result == {"action": "continue"}
+    assert calls["n"] == 3
+    assert plugin._review_failures == 3
+    assert plugin._review_opened_until > 0
+    # 熔断暂停期：不再调用审阅模型
+    result = asyncio.run(plugin.retry_on_reply_response(**_replyer_kwargs("正常回复")))
+    assert result == {"action": "continue"}
+    assert calls["n"] == 3
+
+
+def test_review_circuit_recovers(plugin_module):
+    """冷却期满后恢复探测：探测成功关闭熔断，恢复正常审阅。"""
+    config = copy.deepcopy(FULL_CONFIG)
+    config["llm_review"] = _review_config(include_reply=True)
+    plugin, calls = _review_llm_plugin(
+        plugin_module, config, [_llm_verdict_response("pass")]
+    )
+    # 手动进入熔断开启状态（模拟冷却已过）
+    plugin._review_failures = 3
+    plugin._review_opened_until = -1.0  # 已过期 → 下次调用走恢复探测
+    result = asyncio.run(plugin.retry_on_reply_response(**_replyer_kwargs("正常回复")))
+    assert result == {"action": "continue"}
+    assert calls["n"] == 1
+    assert plugin._review_opened_until == 0.0
+    assert plugin._review_failures == 0
+    assert plugin._review_half_open is False
+
+
+def test_keyword_block_skips_llm_by_default(plugin_module):
+    """字面命中即定论（默认不复核）：驳回且零 LLM 调用。"""
+    config = copy.deepcopy(FULL_CONFIG)
+    config["llm_review"] = _review_config(include_reply=True)
+    plugin, calls = _review_llm_plugin(
+        plugin_module, config, [_llm_verdict_response("pass")]
+    )
+    result = asyncio.run(plugin.retry_on_reply_response(**_replyer_kwargs(INTERCEPTED_TEXT)))
+    modified = result["modified_kwargs"]
+    assert modified["retry"] is True
+    assert modified["matched_regex"] == INTERCEPTED_TEXT
+    assert modified["retry_reason"] == DEFAULT_RETRY_REASON
+    assert calls["n"] == 0
+
+
+def test_review_on_keyword_hit_conflict_llm(plugin_module):
+    """复核开启且优先级为 llm：审阅通过结论推翻字面命中，放行。"""
+    config = copy.deepcopy(FULL_CONFIG)
+    config["llm_review"] = _review_config(
+        include_reply=True, review_on_keyword_hit=True, conflict_priority="llm"
+    )
+    plugin, calls = _review_llm_plugin(
+        plugin_module, config, [_llm_verdict_response("pass")]
+    )
+    result = asyncio.run(plugin.retry_on_reply_response(**_replyer_kwargs(INTERCEPTED_TEXT)))
+    assert result == {"action": "continue"}
+    assert calls["n"] == 1
+
+
+def test_review_on_keyword_hit_conflict_keyword(plugin_module):
+    """复核开启且优先级为 keyword（默认）：字面命中优先于 LLM 的通过结论。"""
+    config = copy.deepcopy(FULL_CONFIG)
+    config["llm_review"] = _review_config(
+        include_reply=True, review_on_keyword_hit=True, conflict_priority="keyword"
+    )
+    plugin, calls = _review_llm_plugin(
+        plugin_module, config, [_llm_verdict_response("pass")]
+    )
+    result = asyncio.run(plugin.retry_on_reply_response(**_replyer_kwargs(INTERCEPTED_TEXT)))
+    modified = result["modified_kwargs"]
+    assert modified["retry"] is True
+    assert modified["matched_regex"] == INTERCEPTED_TEXT
+    assert calls["n"] == 1
+
+
+def test_review_include_reasoning_and_intent_material(plugin_module):
+    """开启送审开关后，材料含思维链与 planner 指示段（R5 / R3 材料范围）。"""
+    config = copy.deepcopy(FULL_CONFIG)
+    config["llm_review"] = _review_config(
+        include_reply=True, include_reasoning=True, include_intent=True
+    )
+    plugin, calls = _review_llm_plugin(
+        plugin_module, config, [_llm_verdict_response("pass")]
+    )
+    kwargs = _replyer_kwargs("正常回复")
+    kwargs["output_items"] = [_reasoning_item("raw_text", text_parts=["内心戏文字"])]
+    kwargs["reply_tool_args"] = {"reply_intent": "打招呼", "chat_anlyze": "闲聊局面"}
+    result = asyncio.run(plugin.retry_on_reply_response(**kwargs))
+    assert result == {"action": "continue"}
+    user_content = calls["prompts"][0][1]["content"]
+    assert "[reply]\n正常回复" in user_content
+    assert "[reasoning]\n内心戏文字" in user_content
+    assert "[planner_instruction]" in user_content
+    assert "回复意图：打招呼" in user_content and "对话局面：闲聊局面" in user_content
+
+
+def test_review_all_include_switches_off_no_call(plugin_module):
+    """总开关开启但三部分送审开关全关：跳过调用，不产生模型费用。"""
+    config = copy.deepcopy(FULL_CONFIG)
+    config["llm_review"] = _review_config(include_reply=False)
+    plugin, calls = _review_llm_plugin(
+        plugin_module, config, [_llm_verdict_response("pass")]
+    )
+    result = asyncio.run(plugin.retry_on_reply_response(**_replyer_kwargs("正常回复")))
+    assert result == {"action": "continue"}
+    assert calls["n"] == 0
+
+
+# ── 重试换模型（R11）──────────────────────────────────────────────────
+
+def _retry_model_config(enable, sequence, mapping, retry_count=2):
+    config = copy.deepcopy(FULL_CONFIG)
+    config["intercept"]["retry_count"] = retry_count
+    config["retry_model"] = {
+        "enable": enable,
+        "sequence": list(sequence),
+        "start_index_by_retry": dict(mapping),
+    }
+    return config
+
+
+def _before_request_kwargs(retry_count):
+    return {
+        "session_id": "s1",
+        "request_type": "chat",
+        "task_name": "replyer",
+        "model_name": "",
+        "extra_prompt": "",
+        "attempt": retry_count + 1,
+        "retry_count": retry_count,
+        "max_retries": 3,
+        "hook_name": "maisaka.replyer.before_request",
+    }
+
+
+def test_before_request_switches_model(plugin_module):
+    """第 1 次重试按映射起始序号 2 切换到序列中的第二个模型。"""
+    config = _retry_model_config(True, ["modelA", "modelB", "modelC"], {"1": 2})
+    plugin = make_plugin(plugin_module, config)
+    plugin._set_context(PluginContext(PLUGIN_ID, rpc_call=None))
+    result = asyncio.run(plugin.switch_model_on_retry(**_before_request_kwargs(1)))
+    modified = result["modified_kwargs"]
+    assert modified["model_name"] == "modelB"
+    # 整体替换语义：全量 kwargs 必须原样带回
+    assert modified["hook_name"] == "maisaka.replyer.before_request"
+    assert modified["retry_count"] == 1
+
+
+def test_before_request_noop_cases(plugin_module):
+    """不干预模型选择的情形：初次生成、映射无该键、k 超出上限、开关关闭。"""
+    # 初次生成（retry_count=0）不干预
+    plugin = make_plugin(
+        plugin_module, _retry_model_config(True, ["modelA", "modelB"], {"1": 2})
+    )
+    plugin._set_context(PluginContext(PLUGIN_ID, rpc_call=None))
+    assert asyncio.run(plugin.switch_model_on_retry(**_before_request_kwargs(0))) == {
+        "action": "continue"
+    }
+    # 映射未配置该次重试
+    plugin2 = make_plugin(
+        plugin_module, _retry_model_config(True, ["modelA", "modelB"], {"1": 1})
+    )
+    plugin2._set_context(PluginContext(PLUGIN_ID, rpc_call=None))
+    assert asyncio.run(plugin2.switch_model_on_retry(**_before_request_kwargs(2))) == {
+        "action": "continue"
+    }
+    # retry_count=2 已达生效上限 N=2（k < N 不满足）
+    assert asyncio.run(plugin2.switch_model_on_retry(**_before_request_kwargs(2))) == {
+        "action": "continue"
+    }
+    # 开关关闭
+    plugin3 = make_plugin(
+        plugin_module, _retry_model_config(False, ["modelA"], {"1": 1})
+    )
+    plugin3._set_context(PluginContext(PLUGIN_ID, rpc_call=None))
+    assert asyncio.run(plugin3.switch_model_on_retry(**_before_request_kwargs(1))) == {
+        "action": "continue"
+    }
+
+
+def test_retry_model_validation_errors(plugin_module):
+    """越界键 / 越界值 / 空序列在加载校验时报错；关闭开关时全部放行。"""
+    # 值越界：起始序号 3 超出序列总长 2
+    plugin = make_plugin(
+        plugin_module, _retry_model_config(True, ["modelA", "modelB"], {"1": 3})
+    )
+    with pytest.raises(ValueError, match="起始序号 3 越界"):
+        plugin._validate_retry_model_config()
+    # 键越界：retry_count=2 时 N=2，键 2 不满足 k < N
+    plugin2 = make_plugin(
+        plugin_module, _retry_model_config(True, ["modelA"], {"2": 1})
+    )
+    with pytest.raises(ValueError, match="键 2 越界"):
+        plugin2._validate_retry_model_config()
+    # 映射非空但序列为空
+    plugin3 = make_plugin(plugin_module, _retry_model_config(True, [], {"1": 1}))
+    with pytest.raises(ValueError, match="sequence 为空"):
+        plugin3._validate_retry_model_config()
+    # 非法键
+    plugin4 = make_plugin(
+        plugin_module, _retry_model_config(True, ["modelA"], {"x": 1})
+    )
+    with pytest.raises(ValueError, match="不是合法重试序号"):
+        plugin4._validate_retry_model_config()
+    # 开关关闭：非法配置不校验
+    plugin5 = make_plugin(
+        plugin_module, _retry_model_config(False, [], {"9": 99})
+    )
+    plugin5._validate_retry_model_config()
+
+
+def test_retry_model_valid_config_passes(plugin_module):
+    """合法配置通过校验；映射为空时不干预直接通过。"""
+    plugin = make_plugin(
+        plugin_module, _retry_model_config(True, ["modelA", "modelB"], {"1": 2})
+    )
+    plugin._validate_retry_model_config()
+    plugin2 = make_plugin(plugin_module, _retry_model_config(True, ["modelA"], {}))
+    plugin2._validate_retry_model_config()
+
+
+# ── /review_test 直测命令（R9）─────────────────────────────────────────
+
+def test_review_test_plain_text(plugin_module):
+    """非 JSON 参数视为回复正文：默认配置下命中拦截词，报告驳回结果。"""
+    sent = []
+
+    async def fake_rpc(method, plugin_id, payload):
+        capability = payload["capability"]
+        if capability == "send.text":
+            sent.append(payload["args"]["text"])
+            return {"success": True}
+        raise AssertionError("unexpected capability")
+
+    plugin = make_live_plugin(plugin_module, fake_rpc)
+    cmd_text = "/review_test " + INTERCEPTED_TEXT
+    success, response, level = asyncio.run(
+        plugin.cmd_review_test(text=cmd_text, stream_id="s1")
+    )
+    assert success is True
+    assert level == 2
+    assert len(sent) == 1
+    assert "驳回" in sent[0] and INTERCEPTED_TEXT in sent[0]
+    # 被测文本本身不发送
+    assert sent != [INTERCEPTED_TEXT]
+
+
+def test_review_test_json_payload(plugin_module):
+    """JSON 参数可构造 reasoning 材料直测思维链匹配链路。"""
+    config = copy.deepcopy(FULL_CONFIG)
+    config["reasoning"] = {
+        "enabled": True,
+        "keywords": ["坏词"],
+        "match_mode": "contains",
+        "case_sensitive": False,
+        "on_hit": "retry",
+    }
+    sent = []
+
+    async def fake_rpc(method, plugin_id, payload):
+        capability = payload["capability"]
+        if capability == "send.text":
+            sent.append(payload["args"]["text"])
+            return {"success": True}
+        raise AssertionError("unexpected capability")
+
+    plugin = make_plugin(plugin_module, config)
+    plugin._set_context(PluginContext(PLUGIN_ID, rpc_call=fake_rpc))
+    cmd_arg = json.dumps(
+        {"response": "正常回复", "reasoning": "我在想坏词的事情"},
+        ensure_ascii=False,
+    )
+    success, _, level = asyncio.run(
+        plugin.cmd_review_test(text="/review_test " + cmd_arg, stream_id="s1")
+    )
+    assert success is True
+    assert level == 2
+    assert len(sent) == 1
+    assert "驳回" in sent[0] and "坏词" in sent[0]
+
+
+def test_review_test_disabled(plugin_module):
+    """[command] enabled=false 时命令不生效。"""
+    config = copy.deepcopy(FULL_CONFIG)
+    config["command"]["enabled"] = False
+    plugin = make_plugin(plugin_module, config)
+    plugin._set_context(PluginContext(PLUGIN_ID, rpc_call=None))
+    success, response, level = asyncio.run(
+        plugin.cmd_review_test(text="/review_test 测试", stream_id="s1")
+    )
+    assert success is False
+    assert response == "命令未启用"
+    assert level == 2
+
+
+def test_review_test_empty_arg(plugin_module):
+    """无参数时返回失败提示，不发起判定。"""
+    plugin = make_live_plugin(plugin_module, lambda *a, **k: None)
+    success, response, level = asyncio.run(
+        plugin.cmd_review_test(text="/review_test", stream_id="s1")
+    )
+    assert success is False
+    assert response == "参数为空"
+    assert level == 2
+
+
+def test_review_test_clean_reply_reports_pass(plugin_module):
+    """全部环节通过时报告放行。"""
+    sent = []
+
+    async def fake_rpc(method, plugin_id, payload):
+        if payload["capability"] == "send.text":
+            sent.append(payload["args"]["text"])
+            return {"success": True}
+        raise AssertionError("unexpected capability")
+
+    plugin = make_live_plugin(plugin_module, fake_rpc)
+    success, _, _ = asyncio.run(
+        plugin.cmd_review_test(text="/review_test 正常回复", stream_id="s1")
+    )
+    assert success is True
+    assert "放行" in sent[0]
