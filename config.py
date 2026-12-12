@@ -132,6 +132,29 @@ class InterceptConfig(PluginConfigBase):
             "order": 6,
         },
     )
+    exhausted_action: Literal["block", "pass"] = Field(
+        default="block",
+        description="重试额度用尽仍不合要求时的处理：block=拦截不发送，pass=放行照发。",
+        json_schema_extra={
+            "label": "额度用尽处理",
+            "hint": "重试次数用尽后回复仍未通过过滤（关键字 / 思维链 / LLM 审阅任一来源驳回）"
+                    "时的最终处理。block（默认）拦截不发送、不留聊天历史，与老版本行为一致；"
+                    "pass 放行照发，只在日志留一条记录。注意：拦截只作用于聊天回复链，"
+                    "其他插件直发的出站消息不在过滤范围。",
+            "order": 7,
+        },
+    )
+    blocked_reply_text: str = Field(
+        default="",
+        description="额度用尽且处理为拦截时替换回复的提示语；留空则直接沉默。",
+        json_schema_extra={
+            "label": "拦截替换提示语",
+            "hint": "仅在「额度用尽处理」为拦截时生效：留空（默认）直接沉默不发送；"
+                    "非空则把被拦截的回复整条替换为这段文本照常发送（等于替麦麦把这句话"
+                    "说出去，会进入聊天历史）。例如「（这个话题我不方便回答）」。",
+            "order": 8,
+        },
+    )
 
 
 class CommandConfig(PluginConfigBase):
@@ -502,12 +525,14 @@ class RetryModelConfig(PluginConfigBase):
     )
     start_index_by_retry: dict[str, int] = Field(
         default_factory=dict,
-        description="第 k 次重试 → 序列起始序号（1-based），k 需小于生效重试次数上限 N。",
+        description="第 k 次重试 → 序列起始序号（1-based），k 不超过生效重试次数上限 N（含最后一次重试）。",
         json_schema_extra={
             "label": "重试起始序号映射",
-            "hint": "键为重试序号（如 \"1\"），值为模型序列起始序号（1 到序列总长）。"
-                    "N 取 [intercept].retry_count 与宿主硬上限（当前 3）的较小者；"
-                    "越界的键或值会在插件加载时报错。",
+            "hint": "键为重试序号（如 \"1\"），值用数字类型的起始序号（1 到序列总长）。"
+                    "WebUI 编辑器虽可选其他值类型，但仅字符串数字可被兼容读取，"
+                    "null / 布尔 / 对象 / 数组会被配置校验拒绝。"
+                    "键最大可配到 N；N 取 [intercept].retry_count 与宿主硬上限"
+                    "（当前 3）的较小者；越界的键或值会在插件加载时报错。",
             "order": 3,
         },
     )

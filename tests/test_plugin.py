@@ -121,67 +121,6 @@ def test_match_keyword_invalid_regex_is_skipped(plugin_module):
     assert plugin._match_keyword("任意文本") is None  # 非法正则跳过，不抛异常
 
 
-# ── 文本提取 ───────────────────────────────────────────────────────────
-
-def test_extract_text_prefers_processed_plain_text(plugin_module):
-    plugin = make_plugin(plugin_module)
-    kwargs = {
-        "processed_plain_text": "顶层文本",
-        "message": {"processed_plain_text": "消息内文本"},
-    }
-    assert plugin._extract_text(kwargs) == "顶层文本"
-
-
-def test_extract_text_filters_non_text_components(plugin_module):
-    """image / emoji 等组件的 data 是地址或结构化数据，不能当正文参与匹配。"""
-    plugin = make_plugin(plugin_module)
-    kwargs = {
-        "message": {
-            "raw_message": {
-                "components": [
-                    {"type": "image", "data": f"https://example.com/{INTERCEPTED_TEXT}.png"},
-                    {"type": "text", "data": "正文内容"},
-                ]
-            }
-        }
-    }
-    text = plugin._extract_text(kwargs)
-    assert text == "正文内容"
-    assert plugin._match_keyword(text) is None
-
-
-# ── 出站拦截 Hook ──────────────────────────────────────────────────────
-
-def _outbound_kwargs(text: str) -> dict:
-    return {
-        "message": {"message_id": "m1"},
-        "processed_plain_text": text,
-        "stream_id": "s1",
-        "hook_name": "send_service.after_build_message",
-    }
-
-
-def test_outbound_hook_aborts_on_match(plugin_module):
-    plugin = make_live_plugin(plugin_module, lambda *a, **k: None)
-    result = asyncio.run(plugin.intercept_outbound_message(**_outbound_kwargs(INTERCEPTED_TEXT)))
-    assert result == {"action": "abort"}
-
-
-def test_outbound_hook_continues_on_clean_text(plugin_module):
-    plugin = make_live_plugin(plugin_module, lambda *a, **k: None)
-    result = asyncio.run(plugin.intercept_outbound_message(**_outbound_kwargs("正常回复")))
-    assert result["action"] == "continue"
-
-
-def test_outbound_hook_disabled(plugin_module):
-    config = copy.deepcopy(FULL_CONFIG)
-    config["plugin"]["enabled"] = False
-    plugin = make_plugin(plugin_module, config)
-    plugin._set_context(PluginContext(PLUGIN_ID, rpc_call=lambda *a, **k: None))
-    result = asyncio.run(plugin.intercept_outbound_message(**_outbound_kwargs(INTERCEPTED_TEXT)))
-    assert result["action"] == "continue"
-
-
 # ── 重试 Hook ──────────────────────────────────────────────────────────
 
 def _replyer_kwargs(text: str, retry_count: int = 0) -> dict:
@@ -206,20 +145,78 @@ def test_retry_hook_requests_regeneration(plugin_module):
     assert modified["retry_count"] == 0
 
 
-def test_retry_hook_stops_at_configured_limit(plugin_module):
-    """配置 retry_count=2：Host 计数到 2 时不再请求重试，放行交由出站拦截兜底。"""
+def test_retry_hook_blocks_at_exhausted_limit(plugin_module):
+    """配置 retry_count=2：Host 计数到 2 时不再请求重试，默认拦截不发送。"""
     plugin = make_live_plugin(plugin_module, lambda *a, **k: None)
+    result = asyncio.run(plugin.retry_on_reply_response(**_replyer_kwargs(INTERCEPTED_TEXT, retry_count=2)))
+    assert result["action"] == "abort"
+    assert "重试额度（2/2）用尽" in result["custom_result"]["reason"]
+    assert f"来源={INTERCEPTED_TEXT}" in result["custom_result"]["reason"]
+
+
+def test_retry_hook_replaces_with_blocked_reply_text(plugin_module):
+    """额度用尽 + 拦截 + 提示语非空：回复被替换为提示语，走宿主正常发送链路。"""
+    config = copy.deepcopy(FULL_CONFIG)
+    config["intercept"]["blocked_reply_text"] = "（这个话题我不方便回答）"
+    plugin = make_plugin(plugin_module, config)
+    plugin._set_context(PluginContext(PLUGIN_ID, rpc_call=lambda *a, **k: None))
+    kwargs = _replyer_kwargs(INTERCEPTED_TEXT, retry_count=2)
+    result = asyncio.run(plugin.retry_on_reply_response(**kwargs))
+    assert result["action"] == "continue"
+    modified = result["modified_kwargs"]
+    # response 覆盖为提示语，其余 kwargs 原样带回
+    assert modified["response"] == "（这个话题我不方便回答）"
+    assert modified["retry_count"] == 2
+    assert modified["session_id"] == "s1"
+    # 不带 retry 标志：不再触发重新生成
+    assert modified.get("retry") is None
+
+
+def test_retry_hook_blocked_reply_text_ignored_on_pass(plugin_module):
+    """额度用尽处理为 pass：放行原回复，提示语不参与。"""
+    config = copy.deepcopy(FULL_CONFIG)
+    config["intercept"]["exhausted_action"] = "pass"
+    config["intercept"]["blocked_reply_text"] = "（这个话题我不方便回答）"
+    plugin = make_plugin(plugin_module, config)
+    plugin._set_context(PluginContext(PLUGIN_ID, rpc_call=lambda *a, **k: None))
+    result = asyncio.run(
+        plugin.retry_on_reply_response(**_replyer_kwargs(INTERCEPTED_TEXT, retry_count=2))
+    )
+    assert result == {"action": "continue"}
+
+
+def test_retry_hook_passes_at_exhausted_limit(plugin_module):
+    """额度用尽处理配为 pass：放行照发。"""
+    config = copy.deepcopy(FULL_CONFIG)
+    config["intercept"]["exhausted_action"] = "pass"
+    plugin = make_plugin(plugin_module, config)
+    plugin._set_context(PluginContext(PLUGIN_ID, rpc_call=lambda *a, **k: None))
     result = asyncio.run(plugin.retry_on_reply_response(**_replyer_kwargs(INTERCEPTED_TEXT, retry_count=2)))
     assert result == {"action": "continue"}
 
 
+def test_retry_hook_llm_block_exhausted(plugin_module):
+    """LLM 审阅驳回且额度用尽：同样按默认拦截（abort 带审阅来源）。"""
+    config = copy.deepcopy(FULL_CONFIG)
+    config["llm_review"] = _review_config(include_reply=True)
+    plugin, calls = _review_llm_plugin(
+        plugin_module, config, [_llm_verdict_response("block", "越界内容")]
+    )
+    result = asyncio.run(
+        plugin.retry_on_reply_response(**_replyer_kwargs("正常回复", retry_count=2))
+    )
+    assert result["action"] == "abort"
+    assert "来源=llm_review" in result["custom_result"]["reason"]
+
+
 def test_retry_hook_retry_count_zero(plugin_module):
+    """retry_count=0：不重试，额度即刻用尽按默认拦截（与配置描述「0 = 不重试直接拦截」一致）。"""
     config = copy.deepcopy(FULL_CONFIG)
     config["intercept"]["retry_count"] = 0
     plugin = make_plugin(plugin_module, config)
     plugin._set_context(PluginContext(PLUGIN_ID, rpc_call=lambda *a, **k: None))
     result = asyncio.run(plugin.retry_on_reply_response(**_replyer_kwargs(INTERCEPTED_TEXT)))
-    assert result == {"action": "continue"}
+    assert result["action"] == "abort"
 
 
 def test_retry_hook_passes_clean_response(plugin_module):
@@ -240,9 +237,8 @@ def test_retry_hook_disabled(plugin_module):
 # ── /filter_test 命令 ──────────────────────────────────────────────────
 
 def test_filter_test_outputs_hint_when_intercepted(plugin_module):
-    """生成结果被自己的出站拦截 Hook 拦下时：补发「[已拦截]」并返回 (True, "[已拦截]", 2)。"""
+    """生成结果命中拦截词：不发送原文，只补发「[已拦截]」并返回 (True, "[已拦截]", 2)。"""
     sent: list[str] = []
-    send_calls = {"n": 0}
 
     async def fake_rpc(method, plugin_id, payload):
         assert method == "cap.call"
@@ -250,11 +246,8 @@ def test_filter_test_outputs_hint_when_intercepted(plugin_module):
         if capability == "llm.generate":
             return {"success": True, "response": INTERCEPTED_TEXT, "reasoning": "", "model": "replyer"}
         if capability == "send.text":
-            send_calls["n"] += 1
             sent.append(payload["args"]["text"])
-            # 第一次发送：文本命中拦截词被 Hook 拦下 → send.text 返回 False；
-            # 第二次发送「[已拦截]」：不命中拦截词 → 返回 True
-            return {"success": send_calls["n"] > 1}
+            return {"success": True}
         raise AssertionError(f"unexpected capability: {capability}")
 
     plugin = make_live_plugin(plugin_module, fake_rpc)
@@ -264,7 +257,8 @@ def test_filter_test_outputs_hint_when_intercepted(plugin_module):
     assert success is True
     assert response == "[已拦截]"
     assert level == 2
-    assert sent == [INTERCEPTED_TEXT, "[已拦截]"]
+    # 命中拦截词：只发送提示，原文不出站
+    assert sent == ["[已拦截]"]
 
 
 def test_filter_test_passes_clean_reply(plugin_module):
@@ -855,8 +849,8 @@ def test_before_request_noop_cases(plugin_module):
     assert asyncio.run(plugin2.switch_model_on_retry(**_before_request_kwargs(2))) == {
         "action": "continue"
     }
-    # retry_count=2 已达生效上限 N=2（k < N 不满足）
-    assert asyncio.run(plugin2.switch_model_on_retry(**_before_request_kwargs(2))) == {
+    # retry_count=3 超出生效上限 N=2
+    assert asyncio.run(plugin2.switch_model_on_retry(**_before_request_kwargs(3))) == {
         "action": "continue"
     }
     # 开关关闭
@@ -869,6 +863,18 @@ def test_before_request_noop_cases(plugin_module):
     }
 
 
+def test_before_request_switches_on_last_retry(plugin_module):
+    """最后一次重试（k = N）也按映射切换模型。"""
+    config = _retry_model_config(True, ["modelA", "modelB"], {"1": 1, "2": 2})
+    plugin = make_plugin(plugin_module, config)
+    plugin._set_context(PluginContext(PLUGIN_ID, rpc_call=None))
+    # N=2：第一次重试用序列第 1 个，第二次重试（最后一次）用序列第 2 个
+    result1 = asyncio.run(plugin.switch_model_on_retry(**_before_request_kwargs(1)))
+    assert result1["modified_kwargs"]["model_name"] == "modelA"
+    result2 = asyncio.run(plugin.switch_model_on_retry(**_before_request_kwargs(2)))
+    assert result2["modified_kwargs"]["model_name"] == "modelB"
+
+
 def test_retry_model_validation_errors(plugin_module):
     """越界键 / 越界值 / 空序列在加载校验时报错；关闭开关时全部放行。"""
     # 值越界：起始序号 3 超出序列总长 2
@@ -877,11 +883,11 @@ def test_retry_model_validation_errors(plugin_module):
     )
     with pytest.raises(ValueError, match="起始序号 3 越界"):
         plugin._validate_retry_model_config()
-    # 键越界：retry_count=2 时 N=2，键 2 不满足 k < N
+    # 键越界：retry_count=2 时 N=2，键 3 超出 k <= N
     plugin2 = make_plugin(
-        plugin_module, _retry_model_config(True, ["modelA"], {"2": 1})
+        plugin_module, _retry_model_config(True, ["modelA"], {"3": 1})
     )
-    with pytest.raises(ValueError, match="键 2 越界"):
+    with pytest.raises(ValueError, match="键 3 越界"):
         plugin2._validate_retry_model_config()
     # 映射非空但序列为空
     plugin3 = make_plugin(plugin_module, _retry_model_config(True, [], {"1": 1}))
@@ -901,11 +907,16 @@ def test_retry_model_validation_errors(plugin_module):
 
 
 def test_retry_model_valid_config_passes(plugin_module):
-    """合法配置通过校验；映射为空时不干预直接通过。"""
+    """合法配置通过校验；k = N 的键合法；映射为空时不干预直接通过。"""
     plugin = make_plugin(
         plugin_module, _retry_model_config(True, ["modelA", "modelB"], {"1": 2})
     )
     plugin._validate_retry_model_config()
+    # N=2 时键 2（最后一次重试）合法
+    plugin_kn = make_plugin(
+        plugin_module, _retry_model_config(True, ["modelA", "modelB"], {"2": 2})
+    )
+    plugin_kn._validate_retry_model_config()
     plugin2 = make_plugin(plugin_module, _retry_model_config(True, ["modelA"], {}))
     plugin2._validate_retry_model_config()
 

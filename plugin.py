@@ -16,33 +16,33 @@
 
 """Filter-sama —— 出站消息过滤器，插件入口。
 
-当出站消息（AI 回复、主动发言、其他插件消息）命中用户配置的提示词时拦截处理，
-并在日志中记录。拦截分两层：
+当聊天回复命中用户配置的提示词或未通过 LLM 审阅时拦截处理，并在日志中记录。
+拦截单层收口于回复器链：
 
-- 第一层 `maisaka.replyer.after_response`：聊天回复刚生成、尚未发出时检查，
-  命中则回带 `retry=True` + `retry_reason` 请求 Host 重新生成。
-  Host 自带有界重试循环（`REPLYER_MAX_HOOK_RETRIES` 硬编码上限 3，写回
-  `retry_count` / `max_retries` 不会被读取），本插件按 kwargs 传入的
-  `retry_count`（已重试次数，从 0 起）与配置的 `retry_count` 比较，
-  自行决定是否继续请求重试；被拒回复不发送、不进聊天历史。
-- 第二层 `send_service.after_build_message`：重试额度用尽仍命中，以及不经
-  回复链的出站消息（主动发言、其他插件消息等）直接命中，abort 中止发送。
+- `maisaka.replyer.after_response`：聊天回复刚生成、尚未发出时执行三级判定
+  （正文关键字 / 思维链关键字 / LLM 审阅），命中则回带 `retry=True` +
+  `retry_reason` 请求 Host 重新生成。Host 自带有界重试循环
+  （`REPLYER_MAX_HOOK_RETRIES` 硬编码上限 3，写回 `retry_count` /
+  `max_retries` 不会被读取），本插件按 kwargs 传入的 `retry_count`（已重试
+  次数，从 0 起）与配置的 `retry_count` 比较，自行决定是否继续请求重试。
+- 重试额度用尽仍不合要求：按 `[intercept].exhausted_action` 处理——block
+  （默认）返回 abort 就地拦截，回复不发送、不进聊天历史（宿主收到
+  after_response 的 abort 后清空正文、终止本轮）；pass 放行照发，日志留记录。
+  拦截与放行对全部驳回来源（关键字 / 思维链 / LLM 审阅）统一生效。
+- 审阅链路失效形态（超时、调用失败、解析失败、熔断暂停期）一律放行，
+  不受 exhausted_action 影响（fail-open）。
 
-为什么出站拦截选 `send_service.after_build_message`：
-- 它是出站消息构建完成的第一个控制点，kwargs 含序列化 SessionMessage
-  （`message`）、`processed_plain_text`、`stream_id` 等，且该 Hook 允许 abort。
-- 主程序收到 abort 后直接 `return None`，跳过 Platform IO 发送，也不写库，
-  即“拦截不发送”且不留聊天历史。
+覆盖范围说明：主动发言走同一 replyer 链、同样被覆盖；其他插件经 send 能力
+直发的出站消息不经回复器链，不在过滤范围。
 
 边界（不越权）：
-- 不修改消息内容；出站拦截层只做“拦截 + 日志”，不发送替代消息。
+- 不修改消息内容；拦截只做“拦截 + 日志”，不发送替代消息。
 - 重试层只回带 retry 标志与约束提示，不替模型生成内容。
-- 出站拦截层作用于所有出站消息，命中即拦，无法区分消息来源。
 
 直测命令（配置 `[command] enabled=true` 后启用）：
-- `/filter_test <消息>`：跳过 planner，把 `<消息>` 直接喂给 reply 任务模型生成并发送。
-  生成结果同样会经过 after_build_message 检查——命中拦截词即被本插件拦下，
-  此时向会话补发一条「[已拦截]」提示，可用于联调验证整条过滤链路。
+- `/filter_test <消息>`：跳过 planner，把 `<消息>` 直接喂给 reply 任务模型生成；
+  生成结果先在本插件内跑与拦截层同一套关键字匹配，命中则不发送并向会话
+  补发一条「[已拦截]」提示，未命中则照发，可用于联调验证过滤链路。
 - `/filter_test`（无参数）：回退到配置的 default_prompt 注入。
 - `/review_test <正文>`：不经真实聊天会话直测重试层审阅链路（关键字匹配、
   reasoning 匹配、LLM 审阅）。参数支持 JSON 对象（键 response / reasoning /
@@ -96,8 +96,6 @@ class FilterSamaPlugin(MaiBotPlugin):
       （受 [intercept] retry_count 约束，宿主另有硬上限 3）
     - maisaka.replyer.before_request: BLOCKING，[retry_model] 启用时按
       重试序号指定本次重试使用的模型
-    - send_service.after_build_message: BLOCKING 拦截，命中提示词即 abort
-      （重试额度用尽后的兜底，也是非回复链出站消息的唯一拦截点）
 
     Command（配置 [command] enabled=true 后启用）:
     - /filter_test: 跳过 planner，把参数直接喂给 reply 模型生成并发送
@@ -213,47 +211,11 @@ class FilterSamaPlugin(MaiBotPlugin):
     # ── HookHandler ────────────────────────────────────────────────────
 
     @HookHandler(
-        "send_service.after_build_message",
-        name="filter_sama_intercept",
-        description="检测出站回复命中过滤提示词时中止发送",
-        mode=HookMode.BLOCKING,
-        order=HookOrder.EARLY,
-        error_policy=ErrorPolicy.SKIP,
-    )
-    async def intercept_outbound_message(self, **kwargs: Any) -> dict[str, Any]:
-        """出站消息构建完成后执行拦截检查。
-
-        kwargs 关键字段：
-        - message: 序列化 SessionMessage（含 processed_plain_text、message_id）
-        - processed_plain_text: 可选的预处理纯文本内容
-        - stream_id: 目标会话 ID
-
-        命中任意提示词 → abort（不发送、不写库）+ 日志提示；未命中 → 放行。
-        """
-        if not self.config.plugin.enabled:
-            return {"action": "continue", "modified_kwargs": kwargs}
-
-        text = self._extract_text(kwargs)
-        matched = self._match_keyword(text) if text else None
-        if matched is None:
-            return {"action": "continue", "modified_kwargs": kwargs}
-
-        # 命中拦截：记录日志并中止发送
-        stream_id = str(kwargs.get("stream_id") or "")
-        message = kwargs.get("message") if isinstance(kwargs.get("message"), dict) else {}
-        message_id = str(message.get("message_id") or "")
-        self._log(
-            f"[Filter-sama] 命中过滤提示词「{matched}」, 消息已拦截不发送 | "
-            f"message_id={message_id or 'unknown'} | stream_id={stream_id or 'unknown'} | "
-            f"回复内容: {self._truncate(text, 200)}"
-        )
-        return {"action": "abort"}
-
-    @HookHandler(
         "maisaka.replyer.after_response",
         name="filter_sama_retry",
         description="回复先过正文与思维链关键字匹配，再按开关交 LLM 审阅（三分类判别）；"
-        "任一环节驳回时请求重新生成，重试额度用尽后放行交由出站拦截兜底",
+        "任一环节驳回时请求重新生成，重试额度用尽后按 [intercept].exhausted_action "
+        "拦截（abort）或放行",
         mode=HookMode.BLOCKING,
         order=HookOrder.EARLY,
         timeout_ms=15000,
@@ -281,7 +243,10 @@ class FilterSamaPlugin(MaiBotPlugin):
 
         任一级判定驳回：
         - 未达配置重试额度 → 回带 retry=True + retry_reason 触发重新生成
-        - 额度用尽 → 放行，由 send_service.after_build_message 兜底拦截
+        - 额度用尽 → 按 [intercept].exhausted_action 处理：block（默认）时若
+          blocked_reply_text 非空则把回复替换为该提示语照发（宿主按
+          modified_kwargs.response 改写回复投影），留空 abort 拦截不发送；
+          pass 放行照发
         """
         if not self.config.plugin.enabled:
             return {"action": "continue"}
@@ -362,13 +327,45 @@ class FilterSamaPlugin(MaiBotPlugin):
         retried = self._coerce_int(kwargs.get("retry_count"), default=0)
         max_retry = self._get_retry_count()
         if retried >= max_retry:
+            exhausted_action = self._get_exhausted_action()
+            if exhausted_action == "pass":
+                self._log(
+                    f"[Filter-sama] 回复未通过过滤（来源={source}），重试额度已用完"
+                    f"（{retried}/{max_retry}），按配置放行照发 | "
+                    f"session_id={session_id or 'unknown'} | "
+                    f"被拒回复: {self._truncate(text, 200)}"
+                )
+                return {"action": "continue"}
+            replacement = self._get_blocked_reply_text()
+            if replacement:
+                # 提示语非空：把回复整条替换为提示语，走宿主正常发送链路
+                # （宿主按 modified_kwargs.response 改写回复投影并照发）
+                self._log(
+                    f"[Filter-sama] 回复未通过过滤（来源={source}），重试额度已用完"
+                    f"（{retried}/{max_retry}），替换为提示语照发 | "
+                    f"session_id={session_id or 'unknown'} | "
+                    f"被拒回复: {self._truncate(text, 200)} | "
+                    f"提示语: {replacement}"
+                )
+                return {
+                    "action": "continue",
+                    "modified_kwargs": {**kwargs, "response": replacement},
+                }
             self._log(
                 f"[Filter-sama] 回复未通过过滤（来源={source}），重试额度已用完"
-                f"（{retried}/{max_retry}），放行交由出站拦截兜底 | "
+                f"（{retried}/{max_retry}），拦截不发送 | "
                 f"session_id={session_id or 'unknown'} | "
                 f"被拒回复: {self._truncate(text, 200)}"
             )
-            return {"action": "continue"}
+            return {
+                "action": "abort",
+                "custom_result": {
+                    "reason": (
+                        f"[Filter-sama] 重试额度（{retried}/{max_retry}）用尽仍未通过"
+                        f"过滤（来源={source}），按配置拦截不发送"
+                    )
+                },
+            }
 
         self._log(
             f"[Filter-sama] 回复未通过过滤「{source}」，请求重新生成"
@@ -401,8 +398,8 @@ class FilterSamaPlugin(MaiBotPlugin):
 
         宿主按顺序策略（sequential）每次重试都会重新选回序列中靠前的模型，
         多次重试大概率重复使用刚被驳回的模型。本处理器在 [retry_model] 启用
-        且当前处于第 k 次重试（k < 生效重试上限 N）时，把序列中配置序号的
-        模型写回 model_name，让重试换一个模型重新生成。
+        且当前处于第 k 次重试（k <= 生效重试上限 N，含最后一次重试）时，
+        把序列中配置序号的模型写回 model_name，让重试换一个模型重新生成。
 
         轮流（balance）或随机（random）策略下请勿启用本功能：插件读不到宿主
         的调用策略，误启用时指定模型在任何策略下都是排他选择，换模型仍会
@@ -448,7 +445,8 @@ class FilterSamaPlugin(MaiBotPlugin):
         返回 (success, response, intercept_message_level=2)：
         - intercept_message_level=2 阻止该消息继续走 Maisaka/planner
         - response 字符串仅作系统日志，实际回复由 self.ctx.send.text 发送；
-          生成结果命中拦截词被拦下时，向会话补发「[已拦截]」提示
+          生成结果先过与拦截层同一套关键字匹配，命中则不发送、向会话
+          补发「[已拦截]」提示
         """
         stream_id = str(kwargs.get("stream_id", ""))
         raw_text = str(kwargs.get("text", "")).strip()
@@ -477,19 +475,23 @@ class FilterSamaPlugin(MaiBotPlugin):
             self.ctx.logger.error("[Filter-sama] reply 生成失败或返回空")
             return False, "reply 生成失败", 2
 
-        # 发送给用户；发送结果不影响拦截（拦截由 intercept=2 保证）
+        # 生成结果先过与拦截层同一套关键字匹配；命中则不发送并补提示
+        matched = self._match_keyword(text)
+        if matched is not None:
+            self._log(
+                f"[Filter-sama] /filter_test 生成结果命中「{matched}」，不发送 | "
+                f"stream_id={stream_id or 'unknown'} | "
+                f"生成内容: {self._truncate(text, 200)}"
+            )
+            try:
+                await self.ctx.send.text(text="[已拦截]", stream_id=stream_id)
+            except Exception as exc:
+                self.ctx.logger.error(f"[Filter-sama] 发送拦截提示异常: {exc}")
+            return True, "[已拦截]", 2
+
+        # 未命中：发送生成结果
         try:
-            result = await self.ctx.send.text(text=text, stream_id=stream_id)
-            if not result:
-                self.ctx.logger.warning(
-                    "[Filter-sama] send.text 返回 False（生成结果被拦截提示词拦下）"
-                )
-                # 向会话补发拦截提示；该文案不含拦截词，不会被自己拦下
-                try:
-                    await self.ctx.send.text(text="[已拦截]", stream_id=stream_id)
-                except Exception as exc:
-                    self.ctx.logger.error(f"[Filter-sama] 发送拦截提示异常: {exc}")
-                return True, "[已拦截]", 2
+            await self.ctx.send.text(text=text, stream_id=stream_id)
             self.ctx.logger.info(
                 f"[Filter-sama] reply 输出已发送: {self._truncate(text, 100)}"
             )
@@ -686,6 +688,21 @@ class FilterSamaPlugin(MaiBotPlugin):
         """读取重试约束提示配置；留空时 Host 重新生成不附加约束句。"""
         try:
             return str(self.config.intercept.retry_reason or "").strip()
+        except Exception:
+            return ""
+
+    def _get_exhausted_action(self) -> str:
+        """读取额度用尽处理配置：block 拦截 / pass 放行。"""
+        try:
+            action = str(self.config.intercept.exhausted_action or "").strip()
+        except Exception:
+            return "block"
+        return action if action in ("block", "pass") else "block"
+
+    def _get_blocked_reply_text(self) -> str:
+        """读取拦截替换提示语；留空表示直接沉默。"""
+        try:
+            return str(self.config.intercept.blocked_reply_text or "").strip()
         except Exception:
             return ""
 
@@ -1533,15 +1550,15 @@ class FilterSamaPlugin(MaiBotPlugin):
         """返回第 retry_count 次重试应指定的模型名；不生效时返回空串。
 
         生效条件全部满足才返回模型名：总开关开启、映射非空、当前处于重试
-        （retry_count >= 1）、k < 生效重试上限 N、映射配置了该次重试的
-        起始序号且序号在序列边界内。
+        （retry_count >= 1）、k 不超过生效重试上限 N（含最后一次重试）、
+        映射配置了该次重试的起始序号且序号在序列边界内。
         """
         if not self._retry_model_enabled():
             return ""
         mapping = self._get_retry_model_mapping()
         if not mapping or retry_count < 1:
             return ""
-        if retry_count >= self._effective_retry_limit():
+        if retry_count > self._effective_retry_limit():
             return ""
         start_index = mapping.get(str(retry_count))
         if start_index is None:
@@ -1562,7 +1579,8 @@ class FilterSamaPlugin(MaiBotPlugin):
 
         - 总开关关闭或映射为空 → 插件不干预模型选择，直接通过；
         - 映射非空时序列必须非空（否则无法把序号翻译为模型名）；
-        - 键必须为正整数重试序号且满足 1 <= k < 生效重试上限 N；
+        - 键必须为正整数重试序号且满足 1 <= k <= 生效重试上限 N
+          （最后一次重试也可指定模型）；
         - 值必须满足 1 <= 起始序号 <= 序列总长。
         """
         if not self._retry_model_enabled():
@@ -1585,10 +1603,10 @@ class FilterSamaPlugin(MaiBotPlugin):
                     f"[Filter-sama] [retry_model].start_index_by_retry 的键 "
                     f"{key!r} 不是合法重试序号"
                 ) from None
-            if retry_no < 1 or retry_no >= limit:
+            if retry_no < 1 or retry_no > limit:
                 raise ValueError(
                     f"[Filter-sama] [retry_model].start_index_by_retry 的键 {retry_no} 越界："
-                    f"需满足 1 <= k < 生效重试上限 N={limit}"
+                    f"需满足 1 <= k <= 生效重试上限 N={limit}"
                     f"（N 取 [intercept].retry_count 与宿主硬上限 "
                     f"{self._REPLYER_MAX_HOOK_RETRIES} 的较小者）"
                 )
@@ -1598,57 +1616,6 @@ class FilterSamaPlugin(MaiBotPlugin):
                     f"次重试的起始序号 {start_index} 越界："
                     f"需满足 1 <= 序号 <= 序列总长 {len(sequence)}"
                 )
-
-    # ── 文本提取 ───────────────────────────────────────────────────────
-
-    def _extract_text(self, kwargs: dict[str, Any]) -> str:
-        """从 Hook kwargs 中提取出站消息的纯文本（三级兜底）。"""
-        # 1. kwargs 顶层 processed_plain_text（SendService 显式传入）
-        raw = kwargs.get("processed_plain_text")
-        if isinstance(raw, str) and raw.strip():
-            return raw
-
-        # 2. 序列化 SessionMessage 的 processed_plain_text
-        message = kwargs.get("message")
-        if isinstance(message, dict):
-            raw = message.get("processed_plain_text")
-            if isinstance(raw, str) and raw.strip():
-                return raw
-
-            # 3. 兜底：从 raw_message 组件序列提取文本
-            return self._extract_text_from_components(message.get("raw_message"))
-
-        return ""
-
-    def _extract_text_from_components(self, raw_message: Any) -> str:
-        """从 raw_message（MessageSequence 序列化）中拼接文本组件。
-
-        1.2.5 的序列化格式为 ``{"type": "text", "data": "<文本>"}``
-        （见 Host 端 `PluginMessageUtils._component_to_dict`）。
-
-        **必须按 type 过滤**：image / emoji / voice 的 `data` 是图片或表情地址，
-        file / at / reply / forward / dict 的 `data` 是结构化数据，都不是回复正文。
-        若不加过滤地把 `data` 当文本，图片 URL 里恰好含关键词就会误拦。
-        """
-        if isinstance(raw_message, dict):
-            components = raw_message.get("components")
-        elif isinstance(raw_message, list):
-            components = raw_message
-        else:
-            return ""
-
-        parts: list[str] = []
-        if isinstance(components, list):
-            for comp in components:
-                if not isinstance(comp, dict):
-                    continue
-                if comp.get("type") != "text":
-                    continue
-                # `data` 是 1.2.x 的字段名；`text` 为兼容更早的序列化格式
-                text_val = comp.get("data") or comp.get("text")
-                if isinstance(text_val, str) and text_val.strip():
-                    parts.append(text_val)
-        return " ".join(p for p in parts if p)
 
     # ── 日志 ───────────────────────────────────────────────────────────
 
