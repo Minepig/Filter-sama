@@ -19,7 +19,9 @@
 AI 生成回复（BaseMaisakaReplyGenerator.generate_reply_with_context）
    ↓  maisaka.replyer.after_response —— retry_on_reply_response（仅聊天回复链，timeout_ms=15000）
    第一级：正文关键字 / 正则（[intercept] 词表）
-   第二级：思维链独立关键字匹配（[reasoning] 词表；提取无条件执行，匹配受 [reasoning].enabled 门控；
+   第二级：思维链独立关键字匹配（[reasoning] 词表；提取在 [reasoning].enabled
+            或（[llm_review].enabled 且 include_reasoning）任一启用时执行，
+            匹配仅受 [reasoning].enabled 门控；
             命中动作 retry 视同字面驳回、log_only 仅写日志）
    第三级：LLM 审阅（[llm_review]，材料为启用送审开关的部分；字面命中默认不送审，
             review_on_keyword_hit=true 时复核、冲突按 conflict_priority 处理）
@@ -98,7 +100,8 @@ _review_reply 每个出口（pass / block / fail 全形态）
      面板据此渲染基础条，provider 名与 wire 载荷能力层不提供、留空
    → 实例目录定位：record_dir 配置覆盖 > MAIBOT_INSTANCE_DIR 环境变量 >
      插件部署位置上推两级（宿主源码 paths.py：第三方插件固定在
-     <实例>/plugins/ 下）；写盘失败记一条日志并停写，热更新或重载后恢复
+     <实例>/plugins/ 下）；写盘失败（OSError）记一条日志并停写，热更新或重载后恢复——其他异常
+      不捕获、冒泡给宿主的 ErrorPolicy.SKIP 跳过处理器
 ```
 
 定位依据（1.4.10 源码核实）：推理过程页的类型/会话/条目全部靠目录扫描
@@ -133,11 +136,14 @@ Host 生成循环每轮 → maisaka.replyer.before_request —— switch_model_o
   reply_style / chat_anlyze 字段；非 JSON → 整体作 response）
 → 构造模拟 after_response 载荷（reasoning 包装为 raw_text 形态 ReasoningItem、
   指示字段放入 reply_tool_args，与宿主真实载荷结构一致）
-→ 调 retry_on_reply_response 完整跑三级判定
+→ 调 retry_on_reply_response 完整跑三级判定（模拟载荷固定 retry_count=0：
+  重试次数配 0 时直接命中额度用尽分支，报告能呈现全部四种终态）
 → _format_review_test_report 把判定结果发回会话；被测文本本身不发送
+→ 开启「写审阅记录」时，本命令的审阅记录写入 llm_review/review_test/ 目录
+  （session_id 固定为 review_test，全量流解析不到、回退规范化名）
 ```
 
-`/filter_test` 直测的是拦截层（send 链路），`/review_test` 直测的是重试层（审阅链路），
+`/filter_test` 直测 reply 生成与关键字拦截，`/review_test` 直测完整三级判定，
 两条命令互补覆盖全部过滤环节。
 
 ### /filter_test 链路
@@ -150,16 +156,16 @@ WebUI 保存配置 → `on_config_update(scope="self")` → `_compile_patterns()
 
 ## 设计取舍
 
-- **拦截单层收口于回复器链**：全部驳回来源（关键字 / 思维链 / LLM 审阅）在 `after_response` 一个 Hook 内闭环——额度内回带 `retry=True` 挽救，额度用尽按 `exhausted_action` abort 拦截或 continue 放行（该 Hook 自 v1.4.0 起允许 abort）。此前版本另有 `send_service.after_build_message` 出站兜底层，该层命中即拦、无法区分消息来源：它会使 `exhausted_action=pass`（额度用尽后放行）的配置失效——同一回复在重试层被放行、又在出站层被拦下；移除后行为完全由本插件的判定与配置决定。代价：其他插件经 send 能力直发的消息（如复读插件）不再被过滤。
+- **拦截单层收口于回复器链**：全部驳回来源（关键字 / 思维链 / LLM 审阅）在 `after_response` 一个 Hook 内闭环——额度内回带 `retry=True` 挽救；额度用尽按 `exhausted_action` 处理（该 Hook 自 v1.4.0 起允许 abort）：pass 放行原回复；block 在 `blocked_reply_text` 留空时 abort 沉默、非空时回带 `modified_kwargs.response` 把回复替换为该固定文案照发（宿主 :1222-1242 消费该字段改写回复投影，文案进聊天历史与 rewrite 监控事件）。此前版本另有 `send_service.after_build_message` 出站兜底层，该层命中即拦、无法区分消息来源：它会使 `exhausted_action=pass`（额度用尽后放行）的配置失效——同一回复在重试层被放行、又在出站层被拦下；移除后行为完全由本插件的判定与配置决定。代价：其他插件经 send 能力直发的消息（如复读插件）不再被过滤。
 - **重试次数的控制方式**：Host 的重试计数是 `generate_reply_with_context` 循环内的局部变量（上限 `REPLYER_MAX_HOOK_RETRIES = 3`，硬编码），插件写回 `retry_count` / `max_retries` / `attempt` **不会被读取**（Host 1.3.15 源码核实）。插件唯一可控手段是按 kwargs 传入的 `retry_count`（已重试次数）与配置比较，逐次决定是否回带 `retry=True`。三级判定（正文 / reasoning / LLM）的驳回共用这一额度与封顶逻辑。
 - **reasoning 提取与两个开关的关系**：`_extract_reasoning` 是 reasoning 匹配（`[reasoning].enabled`）与 LLM 送审（`[llm_review].include_reasoning`）的共同基础，任一启用即提取，提取本身不受任何开关门控；`[reasoning].enabled` 只控制关键字匹配环节。`ReasoningItem` 三形态：raw_text 取 `text_parts`、summary 取 `summary_parts`、opaque 提取不到文本按「本轮无 reasoning」静默跳过（宿主 `serialize_context_item_snapshot` 序列化格式）。
 - **LLM 审阅 fail-open + 插件侧熔断**：审阅链路的一切失败形态（调用异常、`success=false`、空输出、解析失败）统一放行——审阅失效时机器人必须保持可用。宿主对 Hook 处理器失败另有进程级熔断（3 次失败跳过整个处理器），但插件在**审阅调用粒度**自实现了一套：只计审阅失败、判定可解析即清零，冷却按重开次数翻倍、上限 300 秒、half-open 探测恢复——避免一次解析抖动就把整个过滤处理器熔断掉。两套熔断互相独立、参数默认对齐。
 - **复核与冲突优先级的语义**：`conflict_priority` 只作用于「字面命中 + 复核开启 + 审阅通过」的组合；keyword（默认）维持字面驳回，llm 用审阅通过推翻字面命中。字面未命中时的审阅驳回不受优先级影响（那是审阅的主场景）。审阅 fail（链路失效）不构成冲突，字面命中仍按字面处理。
 - **审阅模型任务名默认 fast_model**：宿主 `EMPTY_TASK_FALLBACKS` 让未分配模型的 `fast_model` 任务自动回退 `utils`（`utils_model.py:83-86`）；任务条目不存在时宿主调用直接报错，插件按 fail-open 放行并计入熔断计数。
+- **热更新只重置编译类状态**：熔断计数 / 冷却 / half-open 状态与会话目录名缓存跨配置热更新保留（避免调小冷却参数后被一键绕过；插件重载才全清）。
 - **审阅记录落盘是宿主内部约定的临时依赖**：目录扫描消费不校验记录来源，插件的 JSON 只要带 metadata / messages / output_items 键即可被页面读取；但目录布局与消费键属于宿主私有实现，宿主大版本升级可能静默失效——因此做成默认关闭的独立开关，失败只停写不影响审阅判定，官方提供插件调用的记录通道后本功能可退役。
 - **重试换模型读不到宿主策略**：插件能力面拿不到回复任务的 model_list 与 selection_strategy，`[retry_model].sequence` 由使用者按宿主配置抄写、起始序号对插件内序列校验（加载期报错）；「轮流 / 随机静默忽略」退化为配置说明约束——指定模型在任何策略下都是排他选择，误启用时换模型仍会生效。附带行为：指定模型时该次尝试 `max_attempts=1`，API 级失败不回退其他模型（验收须覆盖）。
 - **`retry_reason` 留空语义**：Host 在 `retry_reason` 为空时重新生成但不追加约束句（纯重新采样）。默认值用中性文案而非「回复包含违禁内容」——因为拦截词覆盖不同质的失败模式（拒答话术的根因常在输入、思维链泄漏是格式问题），预设具体原因会误导模型。
-- **`error_policy=ErrorPolicy.SKIP`**：两个 Hook 出错只跳过本次检查，绝不阻断 MaiBot 主流程。
 - **兼容区间策略**：`host_application` 锁 `1.4.0 ~ 1.4.99`（1.4.x 补丁线全覆盖；MaiBot 出新小线后实测再抬界），`sdk` 锁 `2.6.0 ~ 2.99.99`。不写 `999.999.999`。
 
 ## 能力与权限

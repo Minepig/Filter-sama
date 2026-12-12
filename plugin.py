@@ -36,8 +36,9 @@
 直发的出站消息不经回复器链，不在过滤范围。
 
 边界（不越权）：
-- 不修改消息内容；拦截只做“拦截 + 日志”，不发送替代消息。
-- 重试层只回带 retry 标志与约束提示，不替模型生成内容。
+- 拦截默认直接沉默；[intercept].blocked_reply_text 非空时把回复替换为
+  该固定文案照发（文案来自用户配置，插件不替模型生成内容）。
+- 重试层回带 retry 标志与约束提示请求宿主重新生成，不修改回复内容。
 
 直测命令（配置 `[command] enabled=true` 后启用）：
 - `/filter_test <消息>`：跳过 planner，把 `<消息>` 直接喂给 reply 任务模型生成；
@@ -86,9 +87,11 @@ class FilterSamaPlugin(MaiBotPlugin):
     """Filter-sama 插件主类。
 
     生命周期：
-    - on_load: 打印启动日志，预编译正则，异步校验 reply 模型任务名
+    - on_load: 打印启动日志，预编译正则，校验重试换模型配置；[command].enabled
+      为 true 时异步校验 reply 模型任务名（默认关闭时不校验）
     - on_unload: 清理正则缓存，打印卸载日志
-    - on_config_update: 配置热更新（scope="self"）时重编译正则
+    - on_config_update: 配置热更新（scope="self"）时重编译正则、校验重试换
+      模型配置、重置审阅记录停写标志
 
     HookHandler:
     - maisaka.replyer.after_response: BLOCKING，回复过正文匹配、reasoning
@@ -98,7 +101,8 @@ class FilterSamaPlugin(MaiBotPlugin):
       重试序号指定本次重试使用的模型
 
     Command（配置 [command] enabled=true 后启用）:
-    - /filter_test: 跳过 planner，把参数直接喂给 reply 模型生成并发送
+    - /filter_test: 跳过 planner，把参数直接喂给 reply 模型生成，结果过关键字
+      匹配，命中不发送并回「[已拦截]」
     - /review_test: 直测重试层审阅链路（不发送被测文本，返回判定结果）
     """
 
@@ -140,7 +144,8 @@ class FilterSamaPlugin(MaiBotPlugin):
     # ── 生命周期 ───────────────────────────────────────────────────────
 
     async def on_load(self) -> None:
-        """插件加载时执行：预编译正则缓存，校验重试换模型配置，异步校验 reply 模型任务名。"""
+        """插件加载时执行：预编译正则缓存，校验重试换模型配置；
+        [command].enabled 为 true 时异步校验 reply 模型任务名（默认关闭不校验）。"""
         self._compile_patterns()
         self._compile_reasoning_patterns()
         self._validate_retry_model_config()
@@ -194,7 +199,7 @@ class FilterSamaPlugin(MaiBotPlugin):
     async def on_config_update(
         self, scope: str, config_data: dict[str, Any], version: str
     ) -> None:
-        """配置热重载时执行：self.config 已自动刷新，重编译正则。"""
+        """配置热重载时执行：self.config 已自动刷新，重编译正则、校验换模型配置、重置审阅记录停写标志。"""
         del config_data
         if scope == "self":
             self._compile_patterns()
@@ -215,7 +220,7 @@ class FilterSamaPlugin(MaiBotPlugin):
         name="filter_sama_retry",
         description="回复先过正文与思维链关键字匹配，再按开关交 LLM 审阅（三分类判别）；"
         "任一环节驳回时请求重新生成，重试额度用尽后按 [intercept].exhausted_action "
-        "拦截（abort）或放行",
+        "拦截（abort，或替换为提示语照发）或放行",
         mode=HookMode.BLOCKING,
         order=HookOrder.EARLY,
         timeout_ms=15000,
@@ -428,7 +433,7 @@ class FilterSamaPlugin(MaiBotPlugin):
     @Command(
         name="filter_test",
         pattern=r"^/filter_test\b",
-        description="跳过 planner，把命令参数直接喂给 reply 模型生成并发送。用法: /filter_test <消息>",
+        description="跳过 planner，把命令参数直接喂给 reply 模型生成，命中拦截词不发送并回「[已拦截]」。用法: /filter_test <消息>",
         permission="operator",
     )
     async def cmd_filter_test(self, **kwargs: Any) -> tuple[bool, str, int]:
@@ -510,7 +515,7 @@ class FilterSamaPlugin(MaiBotPlugin):
     async def cmd_review_test(self, **kwargs: Any) -> tuple[bool, str, int]:
         """不经真实聊天会话直测重试层审阅链路。
 
-        现有 /filter_test 只覆盖拦截层（send 链路），本命令补齐重试层直测：
+        现有 /filter_test 覆盖生成与关键字拦截，本命令补齐完整三级判定直测：
         构造模拟 after_response 载荷调用 retry_on_reply_response，完整执行
         正文匹配、思维链匹配与 LLM 审阅三级判定，把结果发回会话。
 
@@ -602,8 +607,9 @@ class FilterSamaPlugin(MaiBotPlugin):
         """解析 /review_test 参数：JSON 对象或纯文本正文。
 
         - "{"response": ...}" 形态 → 解析为字典，值统一转字符串；
+        - "{" 开头但非法 JSON → 整段（含花括号）当正文送审；
         - 其他非空文本 → {"response": <整体文本>}；
-        - 无参数或 JSON 解析失败 → None（由调用方提示参数异常）。
+        - 无参数 → None（由调用方提示参数异常）。
         """
         m = re.match(r"^/review_test\b\s*(.*)$", raw_text, flags=re.DOTALL)
         if not m:
@@ -625,16 +631,36 @@ class FilterSamaPlugin(MaiBotPlugin):
         return {"response": arg}
 
     def _format_review_test_report(self, result: dict[str, Any]) -> str:
-        """把 /review_test 的模拟判定结果格式化为发回会话的报告文本。"""
+        """把 /review_test 的模拟判定结果格式化为发回会话的报告文本。
+
+        终态四种：拦截不发送（abort，retry_count=0 且额度用尽处理为
+        拦截时可达）；放行（无 modified_kwargs）；替换提示语照发
+        （modified_kwargs 带 response 覆盖）；驳回请求重试（modified_kwargs
+        带 retry 标志）。
+        """
+        if str(result.get("action") or "") == "abort":
+            reason = ""
+            custom = result.get("custom_result")
+            if isinstance(custom, dict):
+                reason = str(custom.get("reason") or "")
+            return f"[review_test] 判定结果：拦截不发送\n{reason}".rstrip()
         modified = result.get("modified_kwargs")
         if not isinstance(modified, dict):
             # 放行：包括全部环节通过、审阅未启用、审阅失效按放行处理
             return "[review_test] 判定结果：放行"
-        source = str(modified.get("matched_regex") or "keyword")
-        reason = str(modified.get("retry_reason") or "")
+        if modified.get("retry"):
+            # 驳回请求重试：modified_kwargs 带回 retry 标志（原载荷的 response
+            # 字段只是原样携带，不能作为替换分支的判别依据）
+            source = str(modified.get("matched_regex") or "keyword")
+            reason = str(modified.get("retry_reason") or "")
+            return (
+                f"[review_test] 判定结果：驳回（来源={source}）\n"
+                f"驳回约束：{reason}"
+            )
+        # 额度用尽 + 拦截替换：modified_kwargs 只覆盖 response、不带 retry
         return (
-            f"[review_test] 判定结果：驳回（来源={source}）\n"
-            f"驳回约束：{reason}"
+            "[review_test] 判定结果：替换提示语照发\n"
+            f"提示语：{modified.get('response') or ''}"
         )
 
     async def _generate_reply(self, prompt: str) -> str:
@@ -651,7 +677,7 @@ class FilterSamaPlugin(MaiBotPlugin):
             return ""
 
         if isinstance(result, dict):
-            # llm.generate 返回 {"success", "response", "reasoning", "model"}
+            # llm.generate 返回 {"success", "response", "reasoning", "model_name", ...}
             if result.get("success") is False:
                 reason = result.get("reasoning") or result
                 self.ctx.logger.warning(f"[Filter-sama] llm.generate 返回失败: {reason}")

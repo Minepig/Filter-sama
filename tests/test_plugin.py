@@ -4,10 +4,10 @@
 
     PYTHONPATH=<maibot-plugin-sdk 仓库根> uv run --with pytest --with pydantic python -m pytest -q
 
-覆盖：配置模型默认值、三种匹配模式、文本提取的组件类型过滤、出站拦截 Hook
-的 abort / continue 语义、重试 Hook 的三级判定（正文匹配 / reasoning 独立匹配 /
-LLM 审阅、熔断、复核与冲突优先级）、重试换模型（before_request 与加载校验）、
-/filter_test 与 /review_test 的输出。
+覆盖：配置模型默认值、三种匹配模式、重试封顶与额度用尽处理（拦截 / 放行 /
+提示语替换的 abort / continue 语义）、重试 Hook 的三级判定（正文匹配 /
+reasoning 独立匹配 / LLM 审阅、熔断、复核与冲突优先级）、重试换模型
+（before_request 与加载校验）、/filter_test 与 /review_test 的输出。
 
 全部用例跑在假 RPC 通道上，不发起任何真实 LLM 请求。
 """
@@ -979,6 +979,61 @@ def test_review_test_json_payload(plugin_module):
     assert level == 2
     assert len(sent) == 1
     assert "驳回" in sent[0] and "坏词" in sent[0]
+
+
+def test_review_test_report_four_outcomes(plugin_module):
+    """报告函数能表达全部四种终态，驳回分支带原载荷 response 不得误判为替换。"""
+    plugin = make_plugin(plugin_module)
+    blocked = plugin._format_review_test_report(
+        {"action": "abort", "custom_result": {"reason": "额度用尽仍命中"}}
+    )
+    assert blocked.startswith("[review_test] 判定结果：拦截不发送")
+    assert "额度用尽仍命中" in blocked
+    assert plugin._format_review_test_report({"action": "continue"}) == (
+        "[review_test] 判定结果：放行"
+    )
+    replaced = plugin._format_review_test_report(
+        {"action": "continue", "modified_kwargs": {"response": "（不方便回答）"}}
+    )
+    assert "替换提示语照发" in replaced
+    assert "（不方便回答）" in replaced
+    rejected = plugin._format_review_test_report(
+        {
+            "action": "continue",
+            "modified_kwargs": {
+                "retry": True,
+                "response": "被拒原文",
+                "matched_regex": "坏词",
+                "retry_reason": "请重新生成",
+            },
+        }
+    )
+    assert "驳回（来源=坏词）" in rejected
+    assert "请重新生成" in rejected
+    # 驳回分支原样带回的 response 只是载荷字段，不得误判为替换
+    assert "替换" not in rejected
+
+
+def test_review_test_exhausted_reports_replacement(plugin_module):
+    """重试次数配 0 时模拟载荷直接命中用尽分支：非空提示语报告替换照发。"""
+    sent = []
+
+    async def fake_rpc(method, plugin_id, payload):
+        if payload["capability"] == "send.text":
+            sent.append(payload["args"]["text"])
+            return {"success": True}
+        raise AssertionError("unexpected capability")
+
+    config = copy.deepcopy(FULL_CONFIG)
+    config["intercept"]["retry_count"] = 0
+    config["intercept"]["blocked_reply_text"] = "（这个话题我不方便回答）"
+    plugin = make_plugin(plugin_module, config)
+    plugin._set_context(PluginContext(PLUGIN_ID, rpc_call=fake_rpc))
+    asyncio.run(
+        plugin.cmd_review_test(text="/review_test " + INTERCEPTED_TEXT, stream_id="s1")
+    )
+    assert "替换提示语照发" in sent[0]
+    assert "（这个话题我不方便回答）" in sent[0]
 
 
 def test_review_test_disabled(plugin_module):

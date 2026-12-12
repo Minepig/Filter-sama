@@ -18,7 +18,8 @@
 
 分组：
 - plugin: 插件总开关（enabled / config_version）
-- intercept: 过滤规则（提示词列表、匹配模式、大小写、日志级别、重试次数与约束提示）
+- intercept: 过滤规则（提示词列表、匹配模式、大小写、日志级别、重试次数、约束提示、
+  额度用尽处理与拦截替换提示语）
 - reasoning: 思维链独立关键字匹配（独立词表与命中动作，默认关闭）
 - llm_review: LLM 语义审查（三部分送审开关、审阅模型、复核与冲突优先级、熔断参数）
 - retry_model: 重试换模型（按重试序号指定模型序列起始，仅顺序策略生效）
@@ -79,10 +80,12 @@ class InterceptConfig(PluginConfigBase):
             "<thinking>",
             "</thinking>",
         ],
-        description="命中即拦截的提示词列表，支持多条。默认含 AI 拒答话术与思维链泄漏标记。",
+        description="命中即处理的提示词列表，支持多条。默认含 AI 拒答话术与思维链泄漏标记。",
         json_schema_extra={
             "label": "拦截提示词",
-            "hint": "当出站回复内容命中任一提示词时，该条消息将被拦截不发送。可配置多条，每行一条。默认含「你好，我无法给到相关内容。」与 <thinking>/</thinking> 思维链泄漏标记。",
+            "hint": "当聊天回复内容命中任一提示词时，先按「重试次数」请求重新生成，"
+                    "多次重试仍命中按「额度用尽处理」处理。可配置多条，每行一条。"
+                    "默认含「你好，我无法给到相关内容。」与 <thinking>/</thinking> 思维链泄漏标记。",
             "order": 1,
         },
     )
@@ -91,7 +94,7 @@ class InterceptConfig(PluginConfigBase):
         description="匹配模式：contains=包含匹配，exact=全文一致，regex=正则匹配",
         json_schema_extra={
             "label": "匹配模式",
-            "hint": "contains：回复中包含提示词即拦截；exact：回复与提示词完全一致才拦截；regex：按正则表达式匹配。",
+            "hint": "contains：回复中包含提示词即拦截；exact：回复与提示词完全一致才拦截（两侧首尾空白忽略）；regex：按正则表达式匹配。",
             "order": 2,
         },
     )
@@ -178,7 +181,7 @@ class CommandConfig(PluginConfigBase):
         description="调用 reply 输出使用的模型任务名（对应主程序 model_task_config 中的任务名，如 replyer/planner/utils）",
         json_schema_extra={
             "label": "模型任务名",
-            "hint": "必须是主程序 model_config.toml 的 [model_task_config.*] 中存在的任务名。回复模型任务默认是 replyer；加载时插件会校验并告警。",
+            "hint": "必须是主程序 model_config.toml 的 [model_task_config.*] 中存在的任务名。回复模型任务默认是 replyer；开启 /filter_test 后插件在加载时校验并告警，关闭时不校验。",
             "order": 2,
         },
     )
@@ -265,7 +268,7 @@ class ReasoningConfig(PluginConfigBase):
         json_schema_extra={
             "label": "命中动作",
             "hint": "log_only（默认）只写日志，不影响回复发送，后续 LLM 审阅照常执行；"
-                    "retry 与正文命中同等处理，额度用尽后放行交由出站拦截兜底。",
+                    "retry 与正文命中同等处理，共用「拦截规则」的重试次数与额度用尽处理。",
             "order": 5,
         },
     )
